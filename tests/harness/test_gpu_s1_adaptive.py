@@ -1,4 +1,4 @@
-"""Closed-loop adaptive GPU S1 calibration tests (L1-L4 + multi-round RSI trajectory)."""
+"""Closed-loop GPU S1 calibration and numerical regression tests."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from inferrsi.harness.executor.serving.gpu_s1 import (
     S1Estimator,
     StepCostOracle,
     StepSpec,
+    diff_graph_sources,
     fit_calibration,
     get_hardware_spec,
 )
@@ -25,10 +26,11 @@ def test_generic_rtx4060_skus_and_auto_eager_floor():
 
     hw_laptop = get_hardware_spec("RTX 4060 Laptop GPU")
     hw_desktop = get_hardware_spec("NVIDIA GeForce RTX 4060")
-    assert hw_laptop.sku == "RTX_4060_Laptop" and hw_laptop.sm_arch == 89 and hw_laptop.num_sms == 24
+    assert (
+        hw_laptop.sku == "RTX_4060_Laptop" and hw_laptop.sm_arch == 89 and hw_laptop.num_sms == 24
+    )
     assert hw_desktop.sku == "RTX_4060" and hw_desktop.sm_arch == 89
 
-    # Small model fitting comfortably in 8 GB VRAM (mirroring the RTX 4060 Laptop calibration regime)
     tiny_model = ModelSpec(
         name="tiny-llama-63m",
         num_hidden_layers=8,
@@ -80,7 +82,7 @@ def test_layer1_rls_learns_true_per_edit_microsecond_costs():
     engine = AdaptiveS1Engine(noise=0.03)
     num_layers = 16
     parent_ms = 20.0
-    # True hidden costs on this GPU differ markedly from the generic prior (clone=20, split_norm=24, launch=8).
+    # The synthetic GPU has different edit costs from the initial prior.
     true_us = {"clone": 44.0, "split_norm": 52.0, "launch": 2.0}
     prior_us = {"clone": 20.0, "split_norm": 24.0, "launch": 8.0}
 
@@ -142,96 +144,172 @@ def test_layer1_rls_learns_true_per_edit_microsecond_costs():
     assert sum(late_errs) / len(late_errs) < (sum(early_errs) / len(early_errs)) * 0.35
 
 
-def test_layer2_per_track_gp_isolation_and_ood_uncertainty():
-    engine = AdaptiveS1Engine(noise=0.03)
-
-    # Feed 10 config rounds with positive +6% bias, and 10 graph rounds with -5% bias.
-    for i in range(10):
-        x = (i - 4.5) * 0.2
+def test_extrapolated_savings_cannot_exceed_parent_latency():
+    dep = DeploymentSpec(model="qwen3-8b", sku="L20X", tp=1, cuda_graph=False)
+    engine = AdaptiveS1Engine()
+    layers = StepCostOracle(dep).model.num_hidden_layers
+    for i in range(5):
         engine.observe(
-            attempt_id=f"cfg_{i}",
-            parent_id="base",
-            track="config",
-            phys_delta=0.05 * x,
-            actual_delta=0.05 * x + 0.06,
-            features={"feat_a": x, "delta_tp": 1.0},
-        )
-        engine.observe(
-            attempt_id=f"grp_{i}",
+            attempt_id=str(i),
             parent_id="base",
             track="graph",
-            phys_delta=0.05 * x,
-            actual_delta=0.05 * x - 0.05,
-            features={"feat_a": x, "delta_ops": -2.0},
+            exec_mode="eager_decode",
+            layer_edits={"clone": -1},
+            num_layers=layers,
+            actual_delta=-0.2,
+            phys_delta=0,
+            parent_ms=10,
         )
+    source = "def forward(x): return x"
+    report = S1Estimator().evaluate_round(
+        parent_deployment=dep,
+        steps=[StepSpec("decode", (512,))],
+        overlay=diff_graph_sources(source + ".clone()" * 20, source).overlay,
+        adaptive_engine=engine,
+    )
+    pred = report.details["adaptive"]
+    assert pred["rls_relative_change"] < -1
+    assert pred["active_expert"] == "physics_prior" and report.advice == "unknown"
+    assert report.relative_change >= -0.95 and report.candidate_ms > 0
 
-    cfg_pred = engine.predict(
-        phys_delta=0.0,
+
+def test_measured_and_learned_sync_costs_use_the_same_units():
+    dep = DeploymentSpec(model="qwen3-8b", sku="L20X", tp=1, cuda_graph=False)
+    costs = {"item": 3, "synchronize": 5, "graph_break": 7}
+    cal = CalibrationProfile(
+        incremental_target=StepCostOracle(dep).incremental_target(),
+        incremental_costs_us={"eager_decode": [dict(tokens=1, **costs)]},
+    )
+    oracle = StepCostOracle(dep, calibration=cal)
+    engine = AdaptiveS1Engine(base_calibration=cal)
+    step = StepSpec("decode", (512,))
+    layers = oracle.model.num_hidden_layers
+    for key, us in costs.items():
+        source = "def forward(x): return x"
+        overlay = diff_graph_sources(source, source + f".{key}()").overlay
+        pred = engine.predict(
+            track="graph",
+            phys_delta=0,
+            parent_ms=1,
+            exec_mode="eager_decode",
+            layer_edits=overlay.layer_edits,
+            num_layers=layers,
+        )
+        expected = us * (1 if key == "graph_break" else layers) / 1000
+        delta = oracle.predict_step(step, overlay=overlay).ms - oracle.predict_step(step).ms
+        assert delta == pytest.approx(expected)
+        assert pred.rls_relative_change == pytest.approx(expected)
+
+
+def test_calibrated_error_does_not_include_the_noise_threshold_twice():
+    engine = AdaptiveS1Engine(base_calibration=CalibrationProfile(loo_mape=0.01), noise=0.03)
+    engine.aci_quantile = 0
+    pred = engine.predict(track="config", phys_delta=0.05)
+    assert pred.uncertainty == 0.01 and pred.advice == "regression"
+
+
+def test_covariance_stays_positive_and_observations_are_mode_specific():
+    engine = AdaptiveS1Engine()
+    paired = {"launch": 1, "clone": 1}
+    for i, edit in enumerate([paired] * 3 + [{"split_norm": 1}] * 60 + [paired]):
+        result = engine.observe(
+            attempt_id=str(i),
+            parent_id="base",
+            track="graph",
+            exec_mode="prefill",
+            phys_delta=0.01,
+            actual_delta=0.02,
+            parent_ms=20,
+            num_layers=36,
+            layer_edits=edit,
+        )
+        assert result["eligible"]
+        cov = engine.rls._modes["prefill"]["cov"]
+        assert cov[0][0] * cov[1][1] > cov[0][1] ** 2
+        _, sigma, _ = engine.rls.predict(
+            exec_mode="prefill",
+            phys_delta=0,
+            parent_ms=20,
+            exposure=engine.rls.build_exposure_vector(layer_edits=paired, num_layers=36),
+        )
+        assert sigma > 0
+    assert engine.rls._modes["graph_decode"]["updates"] == 0
+    before = engine.rls.learned_costs_us()
+    engine.observe(
+        attempt_id="cfg",
+        parent_id="base",
         track="config",
-        features={"feat_a": 0.0, "delta_tp": 1.0},
-        attempt_id="q_cfg",
+        actual_delta=0.1,
+        phys_delta=0.03,
+        exec_mode="prefill",
+        parent_ms=20,
+        layer_edits=paired,
     )
-    grp_pred = engine.predict(
-        phys_delta=0.0,
-        track="graph",
-        features={"feat_a": 0.0, "delta_ops": -2.0},
-        attempt_id="q_grp",
-    )
-    ood_pred = engine.predict(
-        phys_delta=0.0,
-        track="graph",
-        features={"feat_a": 50.0, "delta_ops": -200.0},
-        attempt_id="q_ood",
-    )
-
-    # Config and graph residuals stay separated with opposite signs
-    assert cfg_pred.gp_relative_change > 0.03
-    assert grp_pred.gp_relative_change < -0.02
-    # Out-of-distribution point has strictly higher epistemic uncertainty than in-distribution point
-    assert ood_pred.uncertainty > grp_pred.uncertainty
+    assert before == engine.rls.learned_costs_us()
 
 
-def test_layer3_multifidelity_s3_bridge_and_effect_memory():
-    engine = AdaptiveS1Engine(noise=0.03)
-    # Pair several S3 -> S4 measurements where S4 is 0.75 * S3 (Amdahl damping from serving overhead)
-    for i, s3_val in enumerate((-0.20, -0.10, 0.05, 0.16, -0.14), start=1):
-        s4_val = 0.75 * s3_val
-        aid = f"pair_{i}"
-        engine.observe(
-            attempt_id=aid,
-            parent_id="base",
+def test_same_attempt_is_scored_once_against_original_prediction(tmp_path):
+    engine = AdaptiveS1Engine()
+    for i in (1, 2):
+        kw = dict(
+            attempt_id=f"r{i}",
             track="graph",
-            phys_delta=s3_val,
-            actual_delta=s3_val,
-            fidelity="s3",
-            regime="memory_bandwidth",
-            edit_signature="split_norm:-",
+            parent_ms=20,
+            phys_delta=-0.01,
+            layer_edits={"clone": -1},
+            num_layers=36,
         )
-        engine.observe(
-            attempt_id=aid,
-            parent_id="base",
-            track="graph",
-            phys_delta=s3_val,
-            actual_delta=s4_val,
-            fidelity="s4",
-            regime="memory_bandwidth",
-            edit_signature="split_norm:-",
-        )
+        prediction = engine.predict(**kw)
+        engine.observe(**kw, parent_id="base", actual_delta=-0.06, fidelity="s3")
+        assert engine.round_counter == i - 1
+        engine.save(tmp_path / "state.json")
+        engine = AdaptiveS1Engine.load(tmp_path / "state.json")
+        row = engine.observe(**kw, parent_id="base", actual_delta=-0.06)
+        assert row["pre_relative_change"] == prediction.relative_change
+        assert row["abs_error"] == pytest.approx(0.05)
+        assert row["s3_relative_change"] == -0.06
+        assert engine.observe(**kw, parent_id="base", actual_delta=-0.06) == row
+        assert engine.round_counter == i
+        assert engine.rls._modes["mixed"]["updates"] == i
 
-    assert engine.fidelity_bridge.slope < 0.95
-    assert abs(engine.fidelity_bridge.map_s3_to_s4(-0.20) - (-0.15)) < 0.04
 
-    hint = engine.effect_memory.lookup(
-        track="graph", regime="memory_bandwidth", edit_signature="split_norm:-"
+def test_identical_steps_do_not_rescale_rls_targets():
+    dep = DeploymentSpec(model="qwen3-8b", sku="L20X")
+    step = StepSpec("prefill", (512,))
+    kwargs = dict(
+        parent_deployment=dep,
+        overlay=OpDeltaOverlay(
+            source="graph_diff", layer_edits={"clone": -1}, delta_kernel_launches_per_layer=-1
+        ),
     )
-    assert hint is not None
-    assert hint["count"] == 10
-    assert hint["best_observed_rel"] <= -0.15
+    single = S1Estimator().evaluate_round(**kwargs, steps=[step])
+    multiple = S1Estimator().evaluate_round(**kwargs, steps=[step] * 3, weights=[1, 2, 4])
+    assert multiple.parent_ms == pytest.approx(single.parent_ms)
+    assert multiple.relative_change == pytest.approx(single.relative_change)
 
 
-def test_layer4_lcb_aci_tier_a_precedence_and_audit_sampling():
-    engine = AdaptiveS1Engine(noise=0.03, audit_rate=0.20, lcb_z=1.0)
-    # Early uncertainty is large (~0.12) + ACI (~0.024): borderline +5% must stay unknown (no false prune)
+def test_calibration_validates_whole_shapes_and_normalizes_hotspots():
+    dep = DeploymentSpec(model="qwen3-8b", sku="L20X")
+    oracle = StepCostOracle(dep)
+    samples = [
+        AnchorSample(StepSpec("prefill", (length,)), value)
+        for length, value in [(128, 3), (128, 3), (512, 5)]
+    ]
+    assert fit_calibration(oracle, samples).loo_mape is None
+    samples.append(AnchorSample(StepSpec("decode", (128,)), 2))
+    merged = [AnchorSample(samples[0].step, 3, weight=2), *samples[2:]]
+    assert fit_calibration(oracle, samples).loo_mape == pytest.approx(
+        fit_calibration(oracle, merged).loo_mape
+    )
+    cal = AdaptiveS1Engine().calibrate_baseline(
+        oracle, [], baseline_attempt_id="base", kineto_hotspots={"gemm": 75, "attention": 25}
+    )
+    assert cal.hotspot_shares["gemm"] == pytest.approx(0.75)
+
+
+def test_lcb_aci_and_tier_a_precedence():
+    engine = AdaptiveS1Engine(noise=0.03, lcb_z=1.0)
+    # High initial uncertainty should keep a borderline regression undecided.
     borderline = engine.predict(
         phys_delta=0.05,
         track="config",
@@ -247,9 +325,8 @@ def test_layer4_lcb_aci_tier_a_precedence_and_audit_sampling():
         has_tier_a_cliff=True,
     )
     assert cliff.advice == "regression"
-    assert cliff.audit_sampled is False
 
-    # Large surprise false-prune error (predicted +0.20 when actual was -0.05) widens ACI immediately
+    # A surprising improvement widens the interval immediately.
     q_before = engine.aci_quantile
     engine.observe(
         attempt_id="surprise_1",
@@ -272,15 +349,6 @@ def test_layer4_lcb_aci_tier_a_precedence_and_audit_sampling():
         )
     assert engine.aci_quantile < q_after_spike
 
-    # Deterministic shadow audit sampling triggers on a fraction of borderline regressions
-    engine.aci_quantile = 0.005
-    engine.live_calibration = CalibrationProfile(fit_mape=0.01, loo_mape=0.01, status="baseline_anchored")
-    audited = [
-        engine.predict(phys_delta=0.06, track="config", attempt_id=f"cand_{i}").audit_sampled
-        for i in range(50)
-    ]
-    assert any(audited) and not all(audited)
-
 
 def test_closed_loop_36_round_rsi_trajectory_improves_across_regime_shift(tmp_path):
     """End-to-end 36-round RSI simulation with baseline anchoring and Round-18 parent promotion.
@@ -295,7 +363,6 @@ def test_closed_loop_36_round_rsi_trajectory_improves_across_regime_shift(tmp_pa
     estimator = S1Estimator()
     base_oracle = StepCostOracle(dep)
 
-    # Step 0: Anchor generic base model from baseline measurements (real GPU runs ~1.25x compute, 0.85x mem)
     baseline_anchors = []
     for s in (
         StepSpec("prefill", (512,)),
@@ -384,13 +451,11 @@ def test_closed_loop_36_round_rsi_trajectory_improves_across_regime_shift(tmp_pa
             track=report.track,
             phys_delta=ap["phys_relative_change"],
             actual_delta=actual_rel,
-            features=report.details["features"],
+            snapshot=ap,
             parent_ms=report.parent_ms,
             exec_mode=report.details["exec_mode"],
             layer_edits=edits,
             num_layers=layers,
-            regime=report.details["regime"],
-            edit_signature=report.details["edit_signature"],
             promoted=promoted,
             measured_anchors=new_anchors,
             kineto_hotspots=new_kineto,
@@ -402,11 +467,14 @@ def test_closed_loop_36_round_rsi_trajectory_improves_across_regime_shift(tmp_pa
     summary = engine.progress_summary()
     assert summary["observed_rounds"] == 36
     assert summary["regime_epoch"] == 1
-    assert summary["active_expert"] in ("physics_rls", "physics_gp")
+    assert summary["active_expert"] == "physics_rls"
     assert false_prunes == 0
     assert summary["late_half"]["mae"] < summary["early_half"]["mae"]
     assert summary["late_half"]["mae"] < summary["late_half"]["prior_mae"]
-    assert summary["late_half"]["spearman_rho"] is not None and summary["late_half"]["spearman_rho"] >= 0.85
+    assert (
+        summary["late_half"]["spearman_rho"] is not None
+        and summary["late_half"]["spearman_rho"] >= 0.85
+    )
 
     # Verify JSON persistence round-trip reproduces identical predictions
     state_file = tmp_path / "adaptive_state.json"
@@ -415,7 +483,6 @@ def test_closed_loop_36_round_rsi_trajectory_improves_across_regime_shift(tmp_pa
     p1 = engine.predict(
         phys_delta=-0.04,
         track="graph",
-        features={"edit_split_norm": -1.0},
         parent_ms=25.0,
         exec_mode="mixed",
         layer_edits={"split_norm": -1},
@@ -425,7 +492,6 @@ def test_closed_loop_36_round_rsi_trajectory_improves_across_regime_shift(tmp_pa
     p2 = reloaded.predict(
         phys_delta=-0.04,
         track="graph",
-        features={"edit_split_norm": -1.0},
         parent_ms=25.0,
         exec_mode="mixed",
         layer_edits={"split_norm": -1},
@@ -435,3 +501,74 @@ def test_closed_loop_36_round_rsi_trajectory_improves_across_regime_shift(tmp_pa
     assert math.isclose(p1.relative_change, p2.relative_change, rel_tol=1e-12, abs_tol=1e-12)
     assert math.isclose(p1.uncertainty, p2.uncertainty, rel_tol=1e-12, abs_tol=1e-12)
     assert p1.active_expert == p2.active_expert
+
+
+@pytest.mark.parametrize(
+    "name,sku",
+    [
+        ("H100 PCIe GPU", "H100_PCIE"),
+        ("NVIDIA A100 40G GPU", "A100_40G"),
+        ("RTX 4060 Laptop 8GB", "RTX_4060_Laptop"),
+    ],
+)
+def test_specific_sku_match_wins(name, sku):
+    assert get_hardware_spec(name).sku == sku
+
+
+def test_moving_syncs_across_files_cancels_cliff_warnings():
+    source = "def f(x): return x"
+    sync = source + ".item().graph_break()"
+    added = diff_graph_sources(source, sync).overlay
+    removed = diff_graph_sources(sync, source).overlay
+    assert set(added.cliff_reasons) == {"added_host_syncs", "added_graph_breaks"}
+    assert not removed.merge(added).cliff_reasons
+    assert not added.merge(removed).layer_edits
+
+
+def test_collection_add_is_not_a_tensor_operation():
+    source = "def f(x): return len(x)"
+    after = "def f(x):\n    seen = set()\n    seen.add(1)\n    return len(x)"
+    delta = diff_graph_sources(source, after).overlay
+    assert delta.delta_bytes_per_layer == delta.delta_kernel_launches_per_layer == 0
+    for call in ("x.add(1)", "torch.add(x, 1)", "x.clone().add(1)"):
+        edited = f"def f(x: Tensor): return {call}"
+        assert diff_graph_sources(source, edited).overlay.features["add"] == 1
+
+
+def test_split_silu_counts_multiplication_of_tensor_call_result():
+    parent = "def f(x): return silu_and_mul(x)"
+    split = "def f(x):\n    gate, up = x.chunk(2, -1)\n    return functional.silu(gate) * up"
+    assert diff_graph_sources(parent, split).overlay.layer_edits == {"split_silu": 1}
+
+
+def test_changed_methods_keep_branch_edits_and_ignore_scalar_metadata():
+
+    source = """
+class Attention:
+    def forward(self, x):
+        return x.clone()
+class Decoder:
+    def forward(self, x, attn_metadata):
+        if attn_metadata.num_prefills > 0:
+            return x.clone()
+        return x
+"""
+    candidate = source.replace("            return x.clone()", "            return x")
+    report = diff_graph_sources(source, candidate)
+    assert report.overlay.layer_edits == {"clone": -1}
+    scalar = diff_graph_sources(
+        candidate,
+        candidate.replace(
+            "if attn_metadata.num_prefills > 0:", "if attn_metadata.num_prefills + 1 > 0:"
+        ),
+    )
+    assert not scalar.overlay.cliff_reasons
+    assert scalar.overlay.delta_bytes_per_layer == 0
+    merged = report.overlay.merge(scalar.overlay)
+    assert merged.layer_edits == {"clone": -1} and merged.source == "graph_diff"
+    assert merged.merge(report.overlay).layer_edits == {"clone": -2}
+    assert diff_graph_sources("def broken(", candidate).advice == "unknown"
+    assert (
+        diff_graph_sources(source, candidate.replace("return x", "return x.item()")).tier
+        == "tier_a_cliff"
+    )

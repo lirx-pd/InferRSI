@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
-import tempfile
 import time
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -22,44 +19,15 @@ def _inferrsi_version() -> str:
 
 
 def predict(case: dict[str, Any]) -> list[dict[str, Any]]:
-    """Run the isolated GPU S1 worker under a single wall-clock budget with no device access."""
-    deadline = time.monotonic() + case["budget_seconds"]
-    from inferrsi.harness.executor.local_process import execute_command
-    from inferrsi.harness.executor.serving.gpu_s1 import worker as gpu_worker
+    """Evaluate the supplied shapes in-process using the same CPU oracle as session rounds."""
+    from inferrsi.harness.executor.serving.gpu_s1 import predict_job
 
-    with tempfile.TemporaryDirectory() as work:
-        job = Path(work) / "job.json"
-        job.write_text(json.dumps(case, allow_nan=False), encoding="utf-8")
-        command = (sys.executable, "-I", "-B", gpu_worker.__file__, str(job), "{result}")
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", ASCEND_RT_VISIBLE_DEVICES="")
-        run = execute_command(
-            command,
-            Path(work),
-            Path(work) / "simulation",
-            deadline,
-            environment=env,
-            include_cleanup=True,
-        )
-        if run.get("cleanup_verified") is not True:
-            raise RuntimeError("Verify GPU S1 worker cleanup before preparing a campaign")
-        if run["status"] != "completed":
-            case["unavailable"] = (
-                "preparation_timeout" if run["status"] == "timeout" else "simulation_unavailable"
-            )
-            return []
-        result = json.loads(Path(run["result_path"]).read_bytes())
-        case["cpu_seconds"] = result["cpu_seconds"]
-        return result["table"]
-
-
-def _key(row: dict[str, Any]) -> tuple[Any, ...]:
-    return (
-        row["phase"],
-        tuple(row.get("lengths") or ()),
-        int(row.get("prefix", 0)),
-        tuple(row.get("prefill_tokens") or ()),
-        tuple(row.get("decode_contexts") or ()),
-    )
+    try:
+        result = predict_job(dict(case, deadline=time.monotonic() + case["budget_seconds"]))
+    except TimeoutError:
+        case["unavailable"] = "preparation_timeout"
+        return []
+    return result["table"]
 
 
 def prepare(
@@ -78,16 +46,15 @@ def prepare(
     ``evaluation.json`` with zero manual preparation. Use this CLI only when freezing an
     external calibration profile, custom hardware spec, or precomputed step table.
     """
+    from inferrsi.harness.executor.serving._gpu_s1 import resolve_policy
     from inferrsi.harness.executor.serving.gpu_s1 import (
         CalibrationProfile,
         StepSpec,
         extract_kineto_hotspots,
-        parse_deployment,
     )
 
     started = time.monotonic()
     cpu = time.process_time()
-    conditions = settings["conditions"]
     target: dict[str, Any] = {key: case[key] for key in ("model", "sku", "tp")}
     for extra in ("pp", "dp", "ep"):
         if extra in case:
@@ -102,14 +69,14 @@ def prepare(
     ):
         raise ValueError("Expected a non-Ascend GPU target, at least one step, and positive reuse")
 
-    identity: dict[str, Any] = {
-        **target,
-        "schema": 2,
-        "conditions": conditions,
-        "protocol_id": settings["protocol_id"],
-        "version": f"inferrsi-gpu-s1/{_inferrsi_version()}",
-    }
-    parse_deployment(identity)
+    paths = {}
+    for key, path in (("custom_hw_path", custom_hw_path), ("hf_config_path", hf_config_path)):
+        if path or case.get(key):
+            paths[key] = str(Path(path or case[key]).absolute())
+    policy = resolve_policy(dict(settings, gpu_screening={**target, **paths}))
+    if policy is None:
+        raise ValueError("Incompatible GPU deployment or model configuration")
+    identity = dict(policy["identity"], version=f"inferrsi-gpu-s1/{_inferrsi_version()}")
 
     cal_profile = (
         CalibrationProfile.from_dict(calibration)
@@ -127,28 +94,25 @@ def prepare(
                 {**cal_profile.to_dict(), "hotspot_shares": shares}
             )
     cal_dict = cal_profile.to_dict()
-
-    shapes: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for raw_step in case["steps"]:
-        step = StepSpec.from_dict(raw_step).to_dict()
-        shapes[_key(step)] = step
-
-    rows: dict[tuple[Any, ...], dict[str, Any]] = {}
+    shapes = dict.fromkeys(map(StepSpec.from_dict, case["steps"]))
+    rows = {}
     if (
         isinstance(cached, dict)
+        and not any(k in policy or k in cached for k in ("hf_config_path", "custom_hw_path"))
         and cached.get("identity") == identity
-        and cached.get("calibration", CalibrationProfile().to_dict()) == cal_dict
+        and cached.get("calibration") == cal_dict
     ):
-        rows = {_key(row): row for row in cached.get("table", []) if _key(row) in shapes}
+        rows = {StepSpec.from_dict(row): row for row in cached.get("table", [])}
 
     history = case.get("history", {})
     times = [median(values) for values in history.values() if values]
-    missing = [shape for key, shape in shapes.items() if key not in rows]
+    missing = [step.to_dict() for step in shapes if step not in rows]
     estimate = float(case.get("estimate_seconds", 0.0))
 
     prepared: dict[str, Any] = {
         "identity": identity,
-        "steps": list(shapes.values()),
+        **paths,
+        "steps": [step.to_dict() for step in shapes],
         "calibration": cal_dict,
         "calibrate_on_baseline": bool(case.get("calibrate_on_baseline", True)),
         "skip_hot_switch": bool(case.get("skip_hot_switch", False)),
@@ -156,56 +120,46 @@ def prepare(
         "history": history,
         "noise": float(case.get("noise", 0.03)),
     }
-    if custom_hw_path is not None:
-        prepared["custom_hw_path"] = str(Path(custom_hw_path).resolve())
-    elif case.get("custom_hw_path"):
-        prepared["custom_hw_path"] = str(Path(case["custom_hw_path"]).resolve())
-    if hf_config_path is not None:
-        prepared["hf_config_path"] = str(Path(hf_config_path).resolve())
-    elif case.get("hf_config_path"):
-        prepared["hf_config_path"] = str(Path(case["hf_config_path"]).resolve())
 
-    job: dict[str, Any] = {
-        "identity": identity,
-        "steps": missing,
-        "calibration": cal_dict,
-    }
-    if "custom_hw_path" in prepared:
-        job["custom_hw_path"] = prepared["custom_hw_path"]
-    if "hf_config_path" in prepared:
-        job["hf_config_path"] = prepared["hf_config_path"]
-
-    if missing and not times:
-        prepared["deferred"] = {
-            "python": sys.executable,
-            "steps": missing,
-            "estimate_seconds": estimate,
-        }
-    elif missing:
+    # Without timing history, retain the shapes. A round prices them within its
+    # own deadline, using the latest calibration without launching a second worker.
+    if missing and times:
         limit = min(times) * case["reuse"] / 10.0 - (time.monotonic() - started)
         if estimate < limit:
-            job["budget_seconds"] = limit
+            job = dict(
+                policy, identity=identity, steps=missing, calibration=cal_dict, budget_seconds=limit
+            )
             if estimate > 0:
                 job["steps"] = missing[: int(limit / estimate)]
             for row in predict(job):
-                rows[_key(row)] = row
+                rows[StepSpec.from_dict(row)] = row
             if "unavailable" in job:
                 prepared["unavailable"] = job["unavailable"]
 
     prepared["table"] = [rows[k] for k in shapes if k in rows]
-    if not prepared["table"] and "deferred" not in prepared and "unavailable" not in prepared:
+    if times and not prepared["table"] and "unavailable" not in prepared:
         raise ValueError("No prepared step fits the budget. Reuse a compatible table.")
 
-    for optional_key in ("window", "graph", "adaptive", "bucket_steps", "metric_steps"):
+    for optional_key in (
+        "window",
+        "graph",
+        "adaptive",
+        "bucket_steps",
+        "metric_steps",
+        "deployment",
+        "kernel",
+    ):
         if optional_key in case:
             prepared[optional_key] = case[optional_key]
 
     prepared["preparation_seconds"] = max(0.0, time.monotonic() - started)
-    prepared["cpu_seconds"] = max(0.0, time.process_time() - cpu + job.get("cpu_seconds", 0.0))
+    prepared["cpu_seconds"] = time.process_time() - cpu
     return prepared
 
 
 def main() -> None:
+    from inferrsi.harness.executor.serving._plan import validate_service_settings
+
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("evaluation", "case", "output"):
         parser.add_argument(name, type=Path)
@@ -227,6 +181,7 @@ def main() -> None:
         hf_config_path=args.hf_config,
     )
     settings["gpu_screening"] = plan
+    validate_service_settings(settings)
     args.output.write_text(json.dumps(settings, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 

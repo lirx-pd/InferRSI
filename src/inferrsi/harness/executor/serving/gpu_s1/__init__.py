@@ -1,139 +1,49 @@
-"""Generic CPU-only GPU S1 performance estimator and closed-loop online calibrator."""
+"""CPU-only GPU S1 performance estimates for service campaigns."""
 
-from .adaptive import (
-    ADAPTIVE_SCHEMA_VERSION,
-    AdaptivePrediction,
-    AdaptiveS1Engine,
-    EmpiricalEffectMemory,
-    MultiFidelityBridge,
-    OnlineMicroCostRLS,
-)
-from .anchor_calibrator import (
-    extract_anchors_from_metrics,
-    extract_kineto_hotspots,
-    fit_calibration,
-    load_calibration,
-    reanchor_calibration,
-    save_calibration,
-)
-from .compiler_audit import (
-    CompilerAuditReport,
-    KernelCompileMetrics,
-    OccupancyResult,
-    audit_kernel_artifacts,
-    compare_kernel_metrics,
-    compute_occupancy,
-)
+from .adaptive import AdaptivePrediction, AdaptiveS1Engine, OnlineMicroCostRLS
+from .anchor_calibrator import extract_kineto_hotspots, fit_calibration, reanchor_calibration
 from .contracts import (
-    SCHEMA_VERSION,
-    Advice,
     AnchorSample,
     CalibrationProfile,
-    CalibrationStatus,
     DeploymentSpec,
     HardwareSpec,
     ModelSpec,
-    MutationTrack,
     OpDeltaOverlay,
-    Phase,
     S1Report,
-    Status,
     StepCostRow,
     StepSpec,
-    Tier,
-    classify_advice,
 )
-from .graph_diff import (
-    GraphDiffReport,
-    GraphMetrics,
-    analyze_python_source_ast,
-    analyze_torch_callable,
-    diff_graph_files,
-    diff_graph_sources,
-)
+from .graph_diff import GraphDiffReport, diff_graph_sources
 from .pipeline import S1Estimator
-from .residual_calibrator import OnlineResidualCalibrator, kendall_tau, spearman_rho
-from .scheduler_replay import (
-    ReplayMetrics,
-    SimRequest,
-    VirtualClockSimulator,
-    compare_scheduler_policies,
-    compare_scheduler_windows,
-    run_sandboxed_decisions,
-    window_ms,
-)
-from .specs import (
-    HARDWARE_SPECS,
-    MODEL_PRESETS,
-    get_hardware_spec,
-    get_model_spec,
-    load_hf_quant_config,
-)
-from .step_oracle import StepCostOracle, compare_deployments, compare_oracle_steps
-from .worker import compatible, parse_deployment, predict_job
+from .specs import HARDWARE_SPECS, MODEL_PRESETS, get_hardware_spec, get_model_spec
+from .step_oracle import StepCostOracle, compare_deployments
+from .worker import parse_deployment, predict_job
 
 __all__ = [
-    "ADAPTIVE_SCHEMA_VERSION",
-    "SCHEMA_VERSION",
+    "HARDWARE_SPECS",
+    "MODEL_PRESETS",
     "AdaptivePrediction",
     "AdaptiveS1Engine",
-    "Advice",
     "AnchorSample",
     "CalibrationProfile",
-    "CalibrationStatus",
-    "CompilerAuditReport",
     "DeploymentSpec",
-    "EmpiricalEffectMemory",
     "GraphDiffReport",
-    "GraphMetrics",
-    "HARDWARE_SPECS",
     "HardwareSpec",
-    "KernelCompileMetrics",
-    "MODEL_PRESETS",
     "ModelSpec",
-    "MultiFidelityBridge",
-    "MutationTrack",
-    "OccupancyResult",
     "OnlineMicroCostRLS",
-    "OnlineResidualCalibrator",
     "OpDeltaOverlay",
-    "Phase",
-    "ReplayMetrics",
     "S1Estimator",
     "S1Report",
-    "SimRequest",
-    "Status",
     "StepCostOracle",
     "StepCostRow",
     "StepSpec",
-    "Tier",
-    "VirtualClockSimulator",
-    "analyze_python_source_ast",
-    "analyze_torch_callable",
-    "audit_kernel_artifacts",
-    "classify_advice",
     "compare_deployments",
-    "compare_kernel_metrics",
-    "compare_oracle_steps",
-    "compare_scheduler_policies",
-    "compare_scheduler_windows",
-    "compatible",
-    "compute_occupancy",
-    "diff_graph_files",
     "diff_graph_sources",
-    "extract_anchors_from_metrics",
     "extract_kineto_hotspots",
     "fit_calibration",
     "get_hardware_spec",
     "get_model_spec",
-    "kendall_tau",
-    "load_calibration",
-    "load_hf_quant_config",
     "parse_deployment",
     "predict_job",
     "reanchor_calibration",
-    "run_sandboxed_decisions",
-    "save_calibration",
-    "spearman_rho",
-    "window_ms",
 ]

@@ -1,42 +1,91 @@
-# Adaptive CPU-only GPU S1 Screening
+# GPU S1 screening
 
-InferRSI bundles a generic, pure-stdlib GPU S1 performance estimator
-(`inferrsi.harness.executor.serving.gpu_s1`) that activates automatically on GPU/CUDA
-serving campaigns with **no manual preparation step**.
+GPU S1 estimates the cost of a candidate on the CPU before service evaluation.
+It is advisory. The evaluator still decides which checks run, whether a round
+passes, and which candidate becomes the comparison parent.
 
-## Lifecycle
+## Activation
 
-1. **`inferrsi session start`**: Standard GPU `evaluation.json` works out of the box
-   (no `gpu_screening` block required). Built-in GPU SKUs (`L4`, `L20`, `L20X`, `L40S`,
-   `RTX_4060`, `RTX_4060_Laptop`, `RTX_4090`, `A100_40G`, `A100_80G`, `H100_SXM`,
-   `H100_PCIE`, `H200_SXM`, `H20`, `H800_SXM`, `B200_SXM`) and standard HuggingFace
-   `config.json` specs provide the initial physics prior.
-   - To disable on a GPU campaign: set `"gpu_screening": {"enabled": false}`.
-   - To override thresholds or custom paths: pass a partial `"gpu_screening"` object
-     (e.g., `{"noise": 0.05, "custom_hw_path": "...", "hf_config_path": "..."}`).
-2. **`inferrsi session baseline`** (and `refresh-references`): When the baseline settles
-   with `PASS`, `_gpu_s1.calibrate_from_baseline` automatically calibrates the generic
-   base model from baseline measurements (`step_anchors`, `s4_e2e_ms`, `ttft_ms`/`tpot_ms`,
-   or primary latency metric) plus any baseline Kineto hotspot shares, and persists the
-   initial calibrated state under `.private/gpu_s1/adaptive/`.
-3. **`inferrsi session round`**:
-   - Before/alongside evaluation, `_gpu_s1` runs CPU-only code-aware screening across
-     C1 (config/deployment), C2 (sandboxed scheduler window), C3 (automatic AST diff of
-     changed Python files), and C4 (kernel artifacts) through `AdaptiveS1Engine`.
-   - Every measured S3 preview or S4 formal run updates:
-     - **L1**: Lineage/recency-weighted physics re-anchoring, Kineto Amdahl refresh,
-       and mode-partitioned RLS micro-cost posteriors (`launch`, `clone`, `copy_into`,
-       `split_norm`, `split_silu`, `item`, `synchronize`, `graph_break`).
-     - **L2**: Per-track Physics-Prior Gaussian Process (`config`, `scheduler`, `graph`,
-       `kernel`, `hybrid`) with distance-aware epistemic uncertainty.
-     - **L3**: Multi-fidelity S3->S4 calibration bridge and empirical effect memory.
-     - **L4**: Conservative LCB interval pruning, Adaptive Conformal Inference (ACI)
-       safety quantile, deterministic borderline shadow audit sampling (IPW), and an
-       online multi-expert rolling router with automatic fallback to refreshed physics.
-   - When a candidate is promoted (`selected=True`), `_gpu_s1.record_settlement` advances
-     the lineage head, bumps `regime_epoch`, widens ACI safely, and refreshes the physics
-     prior around the new parent.
-4. **Inspect accuracy trajectory and budget**:
-   ```sh
-   python -I trace/gpu_screening/account.py SESSION_DIRECTORY
-   ```
+A supported vLLM service can use the default, L0 or multistage pre-check.
+The estimator reads the active stage's conditions, hardware profile and
+`serve_args`. A disaggregated deployment uses separate prefill and decode
+parallel groups. A plain CUDA runtime without a vLLM profile requires opt-in.
+
+Model dimensions come from `effective_config.model_path/config.json` when
+available, or from a built-in preset. If the SKU is missing, the report labels
+the hardware `generic` and uses median rates from the built-in devices. This
+mode makes no VRAM capacity prediction. Specify the SKU for hardware-specific
+estimates. Unknown models need a local configuration.
+
+Set `"gpu_screening": {"enabled": false}` to disable S1. A partial override in
+`evaluation.json` can supply a SKU, a relative noise threshold and trusted
+absolute paths to local hardware or model specifications.
+
+```json
+{
+  "gpu_screening": {
+    "sku": "H100 PCIe",
+    "noise": 0.03,
+    "hf_config_path": "/models/my-model/config.json"
+  }
+}
+```
+
+The optional `custom_hw_path` and `hf_config_path` inputs must be regular files
+without symlink components and at most 1 MiB each. Candidate entries below are
+relative to the retained candidate trees.
+
+## What a round compares
+
+| Input | Behavior |
+| --- | --- |
+| C1 · `deployment.entry` | Compare JSON settings for block size, memory utilization, KV dtype, CUDA graphs, eager execution, capture sizes and quantization. Candidate JSON cannot select host paths or commands. |
+| C2 · `window` | Replay the candidate and promoted parent schedulers in the artifact sandbox with the same requests and current cost table. The original baseline uses `parent_batches`. Missing shapes yield unknown advice. |
+| C3 · Python sources | Compare the retained parent and candidate, including files reverted to the original baseline. Use `graph.entry`, `graph.entries` and optional `graph.entrypoint` to narrow the comparison. Static analysis counts explicit operations in changed methods and examines both sides of dynamic branches. It cannot determine branch frequency. |
+| C4 · `kernel.entry` or a changed `.ptxas` file | Compare compiler resource summaries, including registers and spills. These counts alone give no latency verdict. |
+
+S1 never imports candidate model code or compiles a kernel. Python sources
+are limited to 2 MiB per file and scheduler artifacts to 64 KiB. Missing
+evidence, a failed sandbox preflight or an exhausted budget cannot reject a
+candidate. A cold retry can replace a hot prediction for the same attempt.
+
+## Calibration and accounting
+
+After cleanup and assessment, the manager updates the private model under the
+session lock. A baseline or reference refresh uses the selected reference run.
+Calibration accepts bound step samples, explicit `bucket_steps` or `metric_steps`,
+and recognized TTFT or TPOT measurements with time units. S4 text matrix
+latencies approximate per-step costs. Verified Kineto device operators supply
+hotspot shares. The estimator weights recent anchors on the selected lineage
+more heavily and holds out whole step shapes for validation.
+
+A round contributes at most one S4 observation against the original prediction.
+S3 is retained for comparison only. Quality failures, unverified cleanup and
+inconclusive results do not train the model. A verified performance regression
+can still teach it. Both the physical model and recursive least squares use
+microseconds per layer for edits including `item` and `synchronize`. Graph
+breaks are charged once per step. Learned estimates apply only when recent
+error improves without worsening false regressions or rank correlation.
+If estimated savings exceed 95% of the parent latency, S1 falls back to the
+physical estimate and widens the interval.
+
+With this checkout installed, inspect a session's private predictions, model
+progress and amortized costs under `.private/gpu_s1/` using
+
+```sh
+python -I trace/gpu_screening/account.py SESSION_DIRECTORY
+```
+
+## Optional preparation
+
+To freeze explicit shapes or an initial calibration before starting a session,
+supply a case with `model`, `sku`, `tp`, positive `reuse` and a nonempty `steps`
+array. With a timing history, the helper precomputes costs within its budget.
+Without history, the round prices the shapes in process as needed.
+
+```sh
+python -I trace/gpu_screening/prepare.py evaluation.json case.json prepared.json
+```
+
+Regenerate older settings that used a deferred Python worker. Private adaptive
+state uses schema 2. Use the original frozen runtime for existing sessions.

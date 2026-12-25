@@ -241,8 +241,7 @@ def validate_mindie(settings):
 def validate_gpu_screening(settings):
     """Check explicit or partial GPU S1 screening settings before any device use."""
     from . import _gpu_s1
-    from .gpu_s1 import worker as gpu_worker
-    from .gpu_s1.contracts import StepSpec
+    from .gpu_s1.contracts import CalibrationProfile, StepSpec
 
     raw = settings["gpu_screening"]
     if not isinstance(raw, dict):
@@ -252,6 +251,8 @@ def validate_gpu_screening(settings):
     if raw.get("enabled") is False:
         return
 
+    if "mindie_screening" in settings:
+        raise ValueError("Cannot combine GPU and MindIE screening")
     # Support both lightweight override dicts (no manual prepare.py needed) and full prepared dicts.
     policy = _gpu_s1.resolve_policy(settings)
     if policy is None:
@@ -276,28 +277,44 @@ def validate_gpu_screening(settings):
                 or type(policy.get("calibrate_on_baseline", True)) is not bool
                 or type(policy.get("skip_hot_switch", False)) is not bool
                 or not isinstance(policy["table"], list)
-                or not (policy["table"] or policy.get("steps") or policy.get("deferred")
+                or not (policy["table"] or policy.get("steps")
                         or policy.get("unavailable") or policy.get("window"))):
             raise ValueError("Invalid GPU screening deployment or cost table")
-        gpu_worker.parse_deployment(identity)
+        CalibrationProfile.from_dict(policy.get("calibration", {}))
+        for name in ("metric_steps", "bucket_steps"):
+            for step in policy.get(name, {}).values():
+                StepSpec.from_dict(step)
+        for name in ("deployment", "kernel", "graph", "window"):
+            if name not in policy:
+                continue
+            section = policy[name]
+            if not isinstance(section, dict):
+                raise ValueError("Invalid GPU screening section")
+            paths = (section["entries"] if name == "graph" and "entry" not in section
+                     else [section["entry"]])
+            if not isinstance(paths, list) or not paths or any(
+                not isinstance(p, str) or not p or "\\" in p or ":" in p
+                or Path(p).is_absolute() or ".." in Path(p).parts
+                for p in paths
+            ):
+                raise ValueError("Unsafe GPU screening entry")
         for row in policy["table"]:
             if not service_io.positive_number(row["ms"]):
                 raise ValueError("Invalid GPU step cost table row")
             StepSpec.from_dict(row)
         for step in policy.get("steps", ()):
             StepSpec.from_dict(step)
-        if deferred := policy.get("deferred"):
-            if (not Path(deferred["python"]).is_absolute() or not deferred["steps"]
-                    or not service_io.finite_number(deferred["estimate_seconds"])
-                    or deferred["estimate_seconds"] < 0):
-                raise ValueError("Invalid deferred GPU S1 preparation")
-            for step in deferred["steps"]:
-                StepSpec.from_dict(step)
-        if adaptive := policy.get("adaptive"):
-            if not isinstance(adaptive, dict):
+        if "deferred" in policy:
+            raise ValueError("Regenerate GPU settings with in-process step preparation")
+        if "adaptive" in policy:
+            adaptive = policy["adaptive"]
+            if not isinstance(adaptive, dict) or set(adaptive) - {
+                "aci_alpha", "aci_step", "lcb_z", "recency_decay", "lineage_decay", "epoch_decay",
+            }:
                 raise ValueError("Invalid adaptive GPU S1 configuration")
             for key, lo, hi in (("aci_alpha", 0.0, 0.5), ("aci_step", 0.0, 0.5),
-                                ("lcb_z", 0.0, 5.0), ("audit_rate", 0.0, 0.25)):
+                                ("lcb_z", 0.0, 5.0), ("recency_decay", 0.0, 1.0),
+                                ("lineage_decay", 0.0, 1.0), ("epoch_decay", 0.0, 1.0)):
                 if key in adaptive and (not service_io.finite_number(adaptive[key])
                                         or not lo <= adaptive[key] <= hi):
                     raise ValueError(f"Out-of-range adaptive parameter: {key}")

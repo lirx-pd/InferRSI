@@ -7,10 +7,7 @@ physics prior (alpha_host_ms=0.0, beta_compute=1.0, beta_memory=1.0, beta_comm=1
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
-from pathlib import Path
 from typing import Any, Sequence
 
 from .contracts import (
@@ -27,7 +24,7 @@ _PRIOR: tuple[float, float, float, float] = (0.0, 1.0, 1.0, 1.0)
 
 
 def _solve_linear_system(mat: list[list[float]], rhs: list[float]) -> list[float] | None:
-    """Solve dense small linear system M * x = rhs via Gaussian elimination with partial pivoting."""
+    """Solve a small linear system using partial pivoting."""
     n = len(rhs)
     if n == 0:
         return []
@@ -126,10 +123,7 @@ def _solve_bounded_ridge_nnls(
 
         if free:
             sub_a = [[a[p][q] for q in free] for p in free]
-            sub_b = [
-                b[p] - sum(a[p][q] * _LOWER_BOUNDS[q] for q in active)
-                for p in free
-            ]
+            sub_b = [b[p] - sum(a[p][q] * _LOWER_BOUNDS[q] for q in active) for p in free]
             sol = _solve_linear_system(sub_a, sub_b)
             if sol is None:
                 continue
@@ -151,15 +145,6 @@ def _solve_bounded_ridge_nnls(
     if best_theta is None:
         return _PRIOR
     return best_theta
-
-
-def _predict_linear(
-    theta: tuple[float, float, float, float],
-    row: tuple[float, float, float, float, float, float],
-) -> float:
-    alpha, bc, bm, bk = theta
-    c_ms, m_ms, k_ms, o_ms, _, _ = row
-    return max(1e-4, alpha + bc * c_ms + bm * m_ms + bk * k_ms + o_ms)
 
 
 def _normalize_hotspot_shares(shares: dict[str, float] | None) -> dict[str, float]:
@@ -235,10 +220,11 @@ def fit_calibration(
     # Extract raw uncalibrated components via an uncalibrated view of the oracle's physics
     rows: list[tuple[float, float, float, float, float, float]] = []
     meta: list[tuple[bool, bool]] = []  # (is_short_eager_prefill, cuda_graph_hit)
-    canonical_anchors: list[dict[str, Any]] = []
     for idx, anchor in enumerate(anchors):
         if not is_positive_finite(anchor.observed_ms):
-            raise ValueError(f"Anchor[{idx}].observed_ms must be positive finite, got {anchor.observed_ms!r}")
+            raise ValueError(
+                f"Anchor[{idx}].observed_ms must be positive finite, got {anchor.observed_ms!r}"
+            )
         if not is_positive_finite(anchor.weight):
             raise ValueError(f"Anchor[{idx}].weight must be positive finite, got {anchor.weight!r}")
         comp = oracle.predict_step_components(anchor.step)
@@ -259,79 +245,57 @@ def fit_calibration(
             and int(comp["active_tokens"]) <= eager_floor_max_tokens
         )
         meta.append((is_short_prefill, cg_hit))
-        canonical_anchors.append(anchor.to_dict())
 
     theta = _solve_bounded_ridge_nnls(rows, ridge=float(ridge))
 
-    # Training fit MAPE
-    fit_errs = [abs(_predict_linear(theta, r) - r[4]) / r[4] for r in rows]
-    fit_mape = sum(fit_errs) / float(len(fit_errs))
+    # Hold out an entire shape, including repeats from previous rounds.
+    groups: dict[StepSpec, list[int]] = {}
+    for i, anchor in enumerate(anchors):
+        groups.setdefault(anchor.step, []).append(i)
+    total_weight = sum(row[5] for row in rows)
 
-    # Leave-one-out MAPE when >= 3 anchors are available
-    loo_mape: float | None = None
-    if len(rows) >= 3:
-        loo_errs: list[float] = []
-        for i in range(len(rows)):
-            train_rows = rows[:i] + rows[i + 1 :]
-            theta_i = _solve_bounded_ridge_nnls(train_rows, ridge=float(ridge))
-            pred_i = _predict_linear(theta_i, rows[i])
-            loo_errs.append(abs(pred_i - rows[i][4]) / rows[i][4])
-        loo_mape = sum(loo_errs) / float(len(loo_errs))
+    def fit(indices, floor):
+        short = [i for i in indices if meta[i][0]] if floor else []
+        rest = [i for i in indices if not (floor and meta[i][0])]
+        plateau = (
+            _weighted_median([rows[i][4] for i in short], [rows[i][5] for i in short])
+            if short
+            else 0.0
+        )
+        return _solve_bounded_ridge_nnls([rows[i] for i in rest], ridge=float(ridge)), plateau
 
-    eager_floor_ms = 0.0
-    if auto_eager_floor:
-        short_idx = [i for i, (is_sp, _) in enumerate(meta) if is_sp]
-        rest_idx = [i for i, (is_sp, _) in enumerate(meta) if not is_sp]
-        if len(short_idx) >= 2 and len(rest_idx) >= 2:
-            floor_cand = _weighted_median(
-                [rows[i][4] for i in short_idx],
-                [rows[i][5] for i in short_idx],
-            )
-            theta_floor = _solve_bounded_ridge_nnls([rows[i] for i in rest_idx], ridge=float(ridge))
-            floor_fit_errs = [
-                abs(
+    def error(params, indices):
+        coefs, plateau = params
+        return (
+            sum(
+                rows[i][5]
+                * abs(
                     _predict_with_floor(
-                        theta_floor, rows[i], cuda_graph_hit=meta[i][1], eager_floor_ms=floor_cand
+                        coefs, rows[i], cuda_graph_hit=meta[i][1], eager_floor_ms=plateau
                     )
                     - rows[i][4]
                 )
                 / rows[i][4]
-                for i in range(len(rows))
-            ]
-            floor_fit_mape = sum(floor_fit_errs) / float(len(floor_fit_errs))
-
-            floor_loo_errs: list[float] = []
-            for i in range(len(rows)):
-                sub_short = [j for j in short_idx if j != i]
-                sub_rest = [j for j in rest_idx if j != i]
-                if not sub_short or not sub_rest:
-                    continue
-                fl_i = _weighted_median(
-                    [rows[j][4] for j in sub_short],
-                    [rows[j][5] for j in sub_short],
-                )
-                th_i = _solve_bounded_ridge_nnls([rows[j] for j in sub_rest], ridge=float(ridge))
-                pred_i = _predict_with_floor(
-                    th_i, rows[i], cuda_graph_hit=meta[i][1], eager_floor_ms=fl_i
-                )
-                floor_loo_errs.append(abs(pred_i - rows[i][4]) / rows[i][4])
-
-            floor_loo_mape = (
-                sum(floor_loo_errs) / float(len(floor_loo_errs))
-                if len(floor_loo_errs) == len(rows)
-                else None
+                for i in indices
             )
-            # Adopt eager floor only when it strictly beats linear generalization by >= 5% relative.
-            linear_score = loo_mape if loo_mape is not None else fit_mape
-            floor_score = floor_loo_mape if floor_loo_mape is not None else floor_fit_mape
-            if floor_score < linear_score * 0.95:
-                theta = theta_floor
-                eager_floor_ms = floor_cand
-                fit_mape = floor_fit_mape
-                loo_mape = floor_loo_mape
+            / total_weight
+        )
 
-    digest_payload = json.dumps(canonical_anchors, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    anchors_digest = hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
+    def cross_validate(floor):
+        return sum(
+            error(fit([j for j in range(len(rows)) if j not in held], floor), held)
+            for held in groups.values()
+        )
+
+    eager_floor_ms = 0.0
+    loo_mape = cross_validate(False) if len(groups) >= 3 else None
+    short_count = sum(meta[indices[0]][0] for indices in groups.values())
+    if auto_eager_floor and short_count >= 2 and len(groups) - short_count >= 2:
+        floor_error = cross_validate(True)
+        if floor_error < loo_mape * 0.95:
+            theta, eager_floor_ms = fit(range(len(rows)), True)
+            loo_mape = floor_error
+    fit_mape = error((theta, eager_floor_ms), range(len(rows)))
 
     norm_hotspots = _normalize_hotspot_shares(hotspot_shares)
 
@@ -345,7 +309,6 @@ def fit_calibration(
         anchor_count=len(anchors),
         loo_mape=loo_mape,
         fit_mape=fit_mape,
-        anchors_digest=anchors_digest,
         hotspot_shares=norm_hotspots,
         eager_baseline_floor_ms=eager_floor_ms,
         incremental_costs_us=dict(incremental_costs_us or {}),
@@ -515,6 +478,7 @@ _OP_FAMILY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _TIME_KEYS: tuple[str, ...] = (
+    "self_us",
     "self_device_time_total",
     "self_cuda_time_total",
     "self_device_time_us",
@@ -550,7 +514,12 @@ def _classify_op_name(name: str) -> str:
 def _extract_entry_weight(entry: dict[str, Any]) -> float:
     for key in _TIME_KEYS:
         val = entry.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0.0:
+        if (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(val)
+            and val > 0.0
+        ):
             return float(val)
     return 0.0
 
@@ -566,7 +535,14 @@ def extract_kineto_hotspots(kineto_summary: dict[str, Any]) -> dict[str, float]:
     for wrapper_key in ("summary", "kineto", "profile"):
         nested = root.get(wrapper_key)
         if isinstance(nested, dict) and any(
-            k in nested for k in ("top_operators", "device_operators", "device_activity", "operators", "kernels")
+            k in nested
+            for k in (
+                "top_operators",
+                "device_operators",
+                "device_activity",
+                "operators",
+                "kernels",
+            )
         ):
             root = nested
             break
@@ -590,7 +566,8 @@ def extract_kineto_hotspots(kineto_summary: dict[str, Any]) -> dict[str, float]:
     if entries:
         # Filter traceEvents to device/kernel events if mixed with CPU/metadata events
         has_kernel_cat = any(
-            str(e.get("cat", "")).casefold() in ("kernel", "gpu_memcpy", "gpu_memset", "cuda_runtime")
+            str(e.get("cat", "")).casefold()
+            in ("kernel", "gpu_memcpy", "gpu_memset", "cuda_runtime")
             for e in entries
         )
         for entry in entries:
@@ -616,161 +593,14 @@ def extract_kineto_hotspots(kineto_summary: dict[str, Any]) -> dict[str, float]:
     else:
         # Fallback: direct dict mapping operator/family names -> numeric durations or shares
         for key, val in root.items():
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0.0:
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and val > 0.0
+            ):
                 key_low = str(key).casefold()
                 fam = key_low if key_low in buckets else _classify_op_name(key_low)
                 buckets[fam] += float(val)
 
-    total = sum(buckets.values())
-    if total <= 0.0:
-        return buckets
-    return {fam: buckets[fam] / total for fam in OP_FAMILIES}
-
-
-def _extract_lengths(rec: dict[str, Any], *, default_len_keys: tuple[str, ...]) -> tuple[int, ...]:
-    raw_lengths = rec.get("lengths")
-    if isinstance(raw_lengths, (list, tuple)) and raw_lengths:
-        parsed = tuple(int(x) for x in raw_lengths)
-        if all(x > 0 for x in parsed):
-            return parsed
-
-    bs = int(rec.get("batch_size") or rec.get("concurrency") or rec.get("num_seqs") or 1)
-    if bs <= 0:
-        return ()
-    for key in default_len_keys:
-        val = rec.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
-            return (int(val),) * bs
-    return ()
-
-
-def extract_anchors_from_metrics(records: Sequence[dict[str, Any]]) -> list[AnchorSample]:
-    """Parse heterogeneous benchmark/metrics JSON records into validated AnchorSample entries."""
-    anchors: list[AnchorSample] = []
-    for rec in records:
-        if not isinstance(rec, dict):
-            continue
-        weight = float(rec.get("weight", 1.0))
-        if not is_positive_finite(weight):
-            weight = 1.0
-        source = str(rec.get("source", "measured"))
-
-        # Case 1: Explicit nested `step` object
-        if isinstance(rec.get("step"), dict):
-            obs = None
-            for k in ("observed_ms", "step_ms", "latency_ms", "ms", "ttft_ms", "tpot_ms"):
-                if is_positive_finite(rec.get(k)):
-                    obs = float(rec[k])
-                    break
-            if obs is None:
-                continue
-            step = StepSpec.from_dict(rec["step"])
-            anchors.append(AnchorSample(step=step, observed_ms=obs, weight=weight, source=source))
-            continue
-
-        # Case 2: Explicit `phase` field at top level
-        phase = rec.get("phase")
-        if phase in ("prefill", "decode", "mix"):
-            obs = None
-            for k in ("observed_ms", "step_ms", "latency_ms", "ms", "ttft_ms", "tpot_ms"):
-                if is_positive_finite(rec.get(k)):
-                    obs = float(rec[k])
-                    break
-            if obs is None:
-                continue
-            prefix = int(rec.get("prefix", 0))
-            if phase == "mix":
-                step = StepSpec(
-                    phase="mix",
-                    lengths=tuple(int(x) for x in rec.get("lengths", ())),
-                    prefix=prefix,
-                    prefill_tokens=tuple(int(x) for x in rec.get("prefill_tokens", ())),
-                    prefill_prefixes=tuple(int(x) for x in rec.get("prefill_prefixes", ())),
-                    decode_contexts=tuple(int(x) for x in rec.get("decode_contexts", ())),
-                )
-            else:
-                default_keys = (
-                    ("prompt_len", "input_len", "seq_len", "context_len", "length")
-                    if phase == "prefill"
-                    else ("context_len", "kv_len", "seq_len", "prompt_len", "length")
-                )
-                lengths = _extract_lengths(rec, default_len_keys=default_keys)
-                if not lengths:
-                    continue
-                step = StepSpec(phase=phase, lengths=lengths, prefix=prefix)
-            step.validate()
-            anchors.append(AnchorSample(step=step, observed_ms=obs, weight=weight, source=source))
-            continue
-
-        # Case 3: Serving benchmark record with ttft_ms and/or tpot_ms (no explicit phase)
-        prefix = int(rec.get("prefix", 0))
-        if is_positive_finite(rec.get("ttft_ms")):
-            lengths = _extract_lengths(
-                rec, default_len_keys=("prompt_len", "input_len", "seq_len", "context_len", "length")
-            )
-            if lengths:
-                step = StepSpec(phase="prefill", lengths=lengths, prefix=prefix)
-                step.validate()
-                anchors.append(
-                    AnchorSample(
-                        step=step,
-                        observed_ms=float(rec["ttft_ms"]),
-                        weight=weight,
-                        source=rec.get("source") or "ttft_ms",
-                    )
-                )
-
-        if is_positive_finite(rec.get("tpot_ms")):
-            raw_lengths = _extract_lengths(
-                rec, default_len_keys=("context_len", "kv_len", "seq_len", "prompt_len", "length")
-            )
-            if raw_lengths:
-                # If prompt_len + output_len are given without explicit context_len, use midpoint decode context
-                if (
-                    "context_len" not in rec
-                    and "kv_len" not in rec
-                    and "lengths" not in rec
-                    and isinstance(rec.get("output_len"), int)
-                    and rec["output_len"] > 1
-                ):
-                    mid_add = rec["output_len"] // 2
-                    decode_lengths = tuple(x + mid_add for x in raw_lengths)
-                else:
-                    decode_lengths = raw_lengths
-                step = StepSpec(phase="decode", lengths=decode_lengths, prefix=0)
-                step.validate()
-                anchors.append(
-                    AnchorSample(
-                        step=step,
-                        observed_ms=float(rec["tpot_ms"]),
-                        weight=weight,
-                        source=rec.get("source") or "tpot_ms",
-                    )
-                )
-    return anchors
-
-
-def save_calibration(profile: CalibrationProfile, path: Path) -> None:
-    """Persist a CalibrationProfile to strict JSON (zero NaN/Inf)."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(profile.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
-    p.write_text(payload, encoding="utf-8")
-
-
-def load_calibration(path: Path) -> CalibrationProfile:
-    """Load and validate a CalibrationProfile from JSON."""
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"Calibration profile not found: {p}")
-    data = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"Calibration file must contain a JSON object: {p}")
-    profile = CalibrationProfile.from_dict(data)
-    if not is_nonnegative_finite(profile.alpha_host_ms):
-        raise ValueError(f"Invalid alpha_host_ms: {profile.alpha_host_ms!r}")
-    for field_name in ("beta_compute", "beta_memory", "beta_comm"):
-        val = getattr(profile, field_name)
-        if not is_positive_finite(val):
-            raise ValueError(f"Invalid {field_name}: {val!r}")
-    return profile
+    return _normalize_hotspot_shares(buckets)

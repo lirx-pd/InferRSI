@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 from gpu_screening import account, prepare
@@ -14,7 +14,12 @@ from gpu_screening import account, prepare
 from inferrsi.harness.executor import artifact_sandbox
 from inferrsi.harness.executor.serving import _gpu_s1 as screening
 from inferrsi.harness.executor.serving import _plan
-from inferrsi.harness.executor.serving.gpu_s1 import AdaptiveS1Engine, StepCostOracle, worker as gpu_worker
+from inferrsi.harness.executor.serving.gpu_s1 import AdaptiveS1Engine, get_hardware_spec
+from inferrsi.harness.executor.serving.gpu_s1 import worker as gpu_worker
+from tests.fixtures.service_reuse import begin, call, diagnose, settings, submit
+from tests.fixtures.service_reuse import campaign as campaign
+from tests.harness import test_screening_stage_box_ready as box
+from tests.harness.test_screening_replay import _make_service_campaign
 
 
 @pytest.fixture
@@ -79,11 +84,7 @@ def gpu_task(tmp_path):
 
     cand_dir = tmp_path / "attempts/r01/candidate"
     cand_dir.mkdir(parents=True)
-    cand_src = (
-        "def forward(x, r, w):\n"
-        "    y = fused_add_rms_norm(x, r, w)\n"
-        "    return y\n"
-    )
+    cand_src = "def forward(x, r, w):\n    y = fused_add_rms_norm(x, r, w)\n    return y\n"
     (cand_dir / "model.py").write_text(cand_src, encoding="utf-8")
 
     baseline_attempt = {
@@ -101,7 +102,7 @@ def gpu_task(tmp_path):
         "path": "attempts/r01",
         "stage_id": "s0",
         "protocol_id": settings["protocol_id"],
-        "parent": baseline_attempt,
+        "parent": dict(baseline_attempt, path="attempts/base/candidate"),
         "pre_check": {"snapshot_id": "snap-01"},
         "conditions": conditions,
         "evaluation_deadline": time.time() + 60.0,
@@ -132,153 +133,105 @@ def test_prepare_and_validate_generic_gpu_screening(gpu_task, monkeypatch):
         prepare.prepare(settings, bad_case)
 
     bad_settings = json.loads(json.dumps(settings))
-    bad_settings["gpu_screening"]["adaptive"] = {"audit_rate": 0.9}
+    bad_settings["gpu_screening"]["adaptive"] = {"aci_alpha": 0.9}
     with pytest.raises(ValueError, match="Out-of-range"):
         _plan.validate_gpu_screening(bad_settings)
 
 
-def test_baseline_auto_calibration_and_deferred_worker_cleanup(gpu_task, tmp_path, monkeypatch):
-    from inferrsi.harness.executor import local_process
-    from inferrsi.harness.manager import _state
-
-    plan, baseline_attempt, pending, _, case = gpu_task
+def test_custom_sku_alias_survives_preparation_prediction_and_settlement(gpu_task, tmp_path):
+    plan, base, pending, _, case = gpu_task
     settings = plan["evaluation_settings"]
-    deferred_case = dict(case)
-    deferred_case.pop("history")
-    settings["gpu_screening"] = prepare.prepare(settings, deferred_case)
+    config = settings["conditions"]["effective_config"]
+    config["gpu_sku"] = "New Card"
+    path = tmp_path / "card.json"
+    path.write_text(json.dumps(dict(get_hardware_spec(case["sku"]).to_dict(), sku="NEW_CARD")))
+    policy = settings["gpu_screening"] = prepare.prepare(
+        settings, dict(case, sku="new-card"), custom_hw_path=path
+    )
+    assert policy["table"]
     _plan.validate_gpu_screening(settings)
-    assert settings["gpu_screening"]["table"] == []
-    assert "deferred" in settings["gpu_screening"]
+    screening.record_settlement(tmp_path, plan, _settled(base))
+    screening.predict(tmp_path, plan, pending)
+    result = _read_private(tmp_path, "r01", "s1")["s1"]
+    assert result["status"] == "completed" and result["calibration_status"] == "baseline_anchored"
+    config["gpu_sku"] = "Other"
+    assert screening.resolve_policy(settings) is None
 
-    # Baseline finishes with real TTFT/TPOT + Kineto summary
-    kineto = {
-        "top_operators": [
-            {"name": "flash_attn_fwd", "self_cuda_time_us": 420.0},
-            {"name": "cublas_gemm_bf16", "self_cuda_time_us": 480.0},
-            {"name": "rms_norm_kernel", "self_cuda_time_us": 100.0},
-        ]
-    }
-    base_record = {
+
+def _settled(pending, *, selected=False, measurements=None, **extra):
+    execution = {
         "cleanup_verified": True,
-        "measurements": {
-            "values": {"ttft_ms": 24.0, "tpot_ms": 11.2, "throughput": 89.0},
-            "step_anchors": [
-                {"step": {"phase": "prefill", "lengths": [512]}, "observed_ms": 24.0},
-                {"step": {"phase": "decode", "lengths": [512, 512]}, "observed_ms": 11.2},
-                {"step": {"phase": "decode", "lengths": [512, 512, 512, 512]}, "observed_ms": 16.5},
-            ],
-        },
-        "profile": {"kineto_summary": kineto},
+        "elapsed_seconds": 30.0,
+        "measurements": measurements or pending.get("measurements"),
+        **extra,
     }
-    attempt = screening.Attempt(tmp_path, plan, baseline_attempt, None)
-    attempt.service, attempt.ready, attempt.cleaned = 10.0, 20.0, 35.0
-    attempt.finish(base_record, time.time() + 30.0)
-
-    # Verify baseline calibration persisted and deferred worker ran cleanly via isolated -I -B worker
-    assert not _state._service_preparation_pending(tmp_path, baseline_attempt)
-    history = json.loads((tmp_path / ".private/gpu_s1/history.json").read_bytes())
-    group, = history["groups"]
-    assert group["baseline_calibration"]["status"] == "baseline_anchored"
-    assert group["baseline_calibration"]["anchor_count"] == 3
-    assert group["baseline_calibration"]["has_kineto_hotspots"] is True
-    assert len(group["prepared"]["table"]) == 3
-
-    # Also verify unverified deferred cleanup is flagged by _state._service_preparation_pending
-    fail_tmp = tmp_path / "unverified"
-    fail_tmp.mkdir()
-    monkeypatch.setattr(
-        local_process,
-        "execute_command",
-        Mock(return_value={"status": "completed", "cleanup_verified": False}),
-    )
-    attempt2 = screening.Attempt(fail_tmp, plan, baseline_attempt, None)
-    attempt2.service, attempt2.ready, attempt2.cleaned = 10.0, 20.0, 35.0
-    attempt2.finish(base_record, time.time() + 30.0)
-    assert _state._service_preparation_pending(fail_tmp, baseline_attempt)
-
-
-def test_graph_diff_prediction_and_closed_loop_settlement(gpu_task, tmp_path):
-    plan, baseline_attempt, pending, _, _ = gpu_task
-    settings = plan["evaluation_settings"]
-
-    # 1. Baseline calibrates the generic model
-    base_attempt = screening.Attempt(tmp_path, plan, baseline_attempt, None)
-    base_attempt.service, base_attempt.ready, base_attempt.cleaned = 1.0, 11.0, 31.0
-    base_attempt.finish(
-        {
-            "cleanup_verified": True,
-            "measurements": baseline_attempt["measurements"],
-            "profile": {"kineto_summary": {"gemm": 50.0, "attention": 35.0, "norm": 15.0}},
-        },
-        time.time() + 30.0,
+    return dict(
+        pending,
+        assessment={"verdict": "PASS", "quality_passed": True},
+        execution=execution,
+        selected=selected,
     )
 
-    # 2. Candidate r01 fuses add+rms_norm and removes clone -> AST diff predicts improvement
-    round_attempt = screening.Attempt(tmp_path, plan, pending, None)
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_graph_diff_prediction_and_closed_loop_settlement(gpu_task, tmp_path, automatic):
+    plan, base, pending, _, _ = gpu_task
+    if automatic:
+        del plan["evaluation_settings"]["gpu_screening"]
+    screening.record_settlement(tmp_path, plan, _settled(base))
+    screening.predict(tmp_path, plan, pending)
     s1 = _read_private(tmp_path, "r01", "s1")["s1"]
-    assert s1["status"] == "completed"
-    assert s1["track"] == "graph"
+    assert s1["status"] == "completed" and s1["track"] == "graph"
     assert s1["calibration_status"] == "baseline_anchored"
-    assert s1["phys_relative_change"] < 0.0
+    assert s1["phys_relative_change"] < 0
     assert s1["layer_edits"] == {"split_norm": -1, "clone": -1}
-
-    # 3. Round finishes with S3 preview + S4 measurement -> feedback updates AdaptiveS1Engine
-    round_attempt.service, round_attempt.ready, round_attempt.cleaned = 1.0, 5.0, 25.0
-    cand_record = {
-        "cleanup_verified": True,
-        "screening": {
-            "measurements": {"values": {"ttft_ms": 16.5, "tpot_ms": 8.6, "throughput": 116.0}}
-        },
-        "measurements": {"values": {"ttft_ms": 16.2, "tpot_ms": 8.5, "throughput": 118.0}},
-        "assessment": {"verdict": "PASS", "reason": "improved"},
-    }
-    round_attempt.finish(cand_record, time.time() + 30.0)
-
+    record = _settled(
+        pending,
+        selected=True,
+        measurements={"values": {"ttft_ms": 16.2, "tpot_ms": 8.5}},
+        screening={"measurements": {"values": {"tpot_ms": 8.6}}},
+    )
+    screening.record_settlement(tmp_path, plan, record)
+    screening.record_settlement(tmp_path, plan, record)
     fb = _read_private(tmp_path, "r01", "feedback")
-    assert len(fb["updates"]) == 2  # both S3 preview and full S4 fed back
-    assert fb["updates"][-1]["fidelity"] == "s4"
-    assert fb["updates"][-1]["actual_relative_change"] == pytest.approx(8.5 / 9.5 - 1.0, rel=1e-6)
-    assert fb["promoted"] is False
-
-    # 4. Settlement promotes r01 -> bumps regime_epoch and updates lineage head
-    settled_record = {
-        **pending,
-        "selected": True,
-        "assessment": {"verdict": "PASS", "reason": "improved"},
-        "execution": cand_record,
-    }
-    screening.record_settlement(tmp_path, plan, settled_record)
-    fb_after = _read_private(tmp_path, "r01", "feedback")
-    assert fb_after["promoted"] is True
-    assert fb_after["regime_epoch"] == 1
-
-    # 5. Post-campaign accounting reports both attempt accuracy and adaptive learning progress
+    (update,) = fb["updates"]
+    assert update["fidelity"] == "s4"
+    assert update["actual_relative_change"] == pytest.approx(8.5 / 9.5 - 1)
+    assert update["s3_relative_change"] == pytest.approx(8.6 / 9.5 - 1)
+    assert update["abs_error"] == pytest.approx(abs(s1["relative_change"] - (8.5 / 9.5 - 1)))
+    engine = AdaptiveS1Engine.load(screening._adaptive_path(tmp_path, pending))
+    assert engine.live_calibration.anchor_count == 4
+    assert engine.lineage_head_id == "r01"
+    assert fb["promoted"] and fb["regime_epoch"] == 1
     acct = account.report(tmp_path)
-    assert len(acct["attempts"]) == 1
-    assert acct["attempts"][0]["promoted"] is True
-    assert acct["attempts"][0]["actual_relative_change"] is not None
-    assert len(acct["adaptive_progress"]) == 1
-    assert acct["adaptive_progress"][0]["observed_rounds"] == 2
-    assert acct["adaptive_progress"][0]["regime_epoch"] == 1
+    assert acct["attempts"][0]["promoted"]
+    assert acct["adaptive_progress"][0]["observed_rounds"] == 1
+
+
+def test_account_uses_recorded_elapsed_time_and_rejects_symlinks(gpu_task, tmp_path):
+    plan, _, pending, _, _ = gpu_task
+    screening.predict(tmp_path, plan, pending)
+    path = screening._path(tmp_path, pending, "s1")
+    path.with_suffix(".time.json").write_text('{"seconds": 1000}')
+    (row,) = account.report(tmp_path)["attempts"]
+    assert row["s1_seconds"] == _read_private(tmp_path, "r01", "s1")["elapsed_seconds"]
+    try:
+        path.with_name("feedback.json").symlink_to(path)
+    except OSError:
+        pytest.skip("Symbolic links unavailable")
+    with pytest.raises(ValueError, match="Symbolic"):
+        account.report(tmp_path)
 
 
 def test_maximize_objective_inverts_to_latency_convention(gpu_task, tmp_path):
-    plan, baseline_attempt, pending, _, _ = gpu_task
+    plan, _, pending, _, _ = gpu_task
     plan["evaluation_settings"]["ranking"] = ["throughput"]
-    # Candidate improves throughput by +25% (105 -> 131.25) => equivalent latency change = 105/131.25 - 1 = -0.20
     screening.begin(tmp_path, plan, pending, ["R3_model_graph"])
-    fb = screening.record_round_feedback(
-        tmp_path,
-        plan,
-        pending,
-        {
-            "measurements": {"values": {"throughput": 131.25}},
-            "assessment": {"verdict": "PASS", "reason": "improved"},
-        },
-        promoted=False,
-    )
-    assert fb is not None
-    assert fb["updates"][-1]["actual_relative_change"] == pytest.approx(-0.20, rel=1e-6)
+    record = _settled(pending, measurements={"values": {"throughput": 131.25}})
+    screening.record_settlement(tmp_path, plan, record)
+    fb = _read_private(tmp_path, "r01", "feedback")
+    assert not fb["promoted"]
+    assert fb["updates"][0]["actual_relative_change"] == pytest.approx(-0.20)
 
 
 def test_scheduler_window_replay_and_skip_guards(gpu_task, tmp_path, monkeypatch):
@@ -302,7 +255,9 @@ def test_scheduler_window_replay_and_skip_guards(gpu_task, tmp_path, monkeypatch
     assert s1["phys_relative_change"] < 0.0
 
     # Deployment mismatch skips cleanly
-    bad_pending = dict(pending, attempt_id="r02", conditions=dict(pending["conditions"], model="other"))
+    bad_pending = dict(
+        pending, attempt_id="r02", conditions=dict(pending["conditions"], model="other")
+    )
     screening.begin(tmp_path, plan, bad_pending, ["R2_scheduler"])
     assert _read_private(tmp_path, "r02", "s1")["s1"] == {
         "status": "skipped",
@@ -332,56 +287,527 @@ def test_zero_config_auto_activation_without_prepare_py(gpu_task, tmp_path):
     assert resolved["calibrate_on_baseline"] is True
     assert resolved["preparation_seconds"] == 0.0
 
-    # 1. Baseline finishes -> auto-calibrates generic base model on CPU
-    base_attempt = screening.Attempt(tmp_path, plan, baseline_attempt, None)
-    base_attempt.service, base_attempt.ready, base_attempt.cleaned = 1.0, 10.0, 28.0
-    base_attempt.finish(
-        {
-            "cleanup_verified": True,
-            "measurements": baseline_attempt["measurements"],
-            "profile": {"kineto_summary": {"gemm": 55.0, "attention": 35.0, "norm": 10.0}},
-        },
-        time.time() + 30.0,
-    )
-
-    # 2. Candidate round automatically discovers changed model.py (no graph.entry needed!)
-    round_attempt = screening.Attempt(tmp_path, plan, pending, None)
-    s1 = _read_private(tmp_path, "r01", "s1")["s1"]
-    assert s1["status"] == "completed"
-    assert s1["track"] == "graph"
-    assert s1["calibration_status"] == "baseline_anchored"
-    assert s1["layer_edits"] == {"split_norm": -1, "clone": -1}
-    assert s1["phys_relative_change"] < 0.0
-
-    # 3. Round measurement + settlement automatically feed back and promote parent
-    round_attempt.service, round_attempt.ready, round_attempt.cleaned = 1.0, 5.0, 22.0
-    cand_record = {
-        "cleanup_verified": True,
-        "measurements": {"values": {"ttft_ms": 16.0, "tpot_ms": 8.4, "throughput": 119.0}},
-        "assessment": {"verdict": "PASS", "reason": "improved"},
-    }
-    round_attempt.finish(cand_record, time.time() + 30.0)
-    screening.record_settlement(
-        tmp_path,
-        plan,
-        {**pending, "selected": True, "assessment": cand_record["assessment"], "execution": cand_record},
-    )
-    fb = _read_private(tmp_path, "r01", "feedback")
-    assert fb["promoted"] is True and fb["regime_epoch"] == 1
-
-    # 4. Lightweight partial override works cleanly without prepare.py
-    settings["gpu_screening"] = {"noise": 0.05, "adaptive": {"audit_rate": 0.1}}
+    settings["gpu_screening"] = {"noise": 0.05, "adaptive": {"lcb_z": 1.2}}
     _plan.validate_gpu_screening(settings)
     assert screening.resolve_policy(settings)["noise"] == 0.05
-
-    # 5. Explicit opt-out disables GPU S1 cleanly
     settings["gpu_screening"] = {"enabled": False}
-    _plan.validate_gpu_screening(settings)
-    assert screening.is_active(settings) is False
+    assert not screening.is_active(settings)
+    del settings["gpu_screening"]
+    settings["conditions"]["runtime"] = "CANN"
+    assert not screening.is_active(settings)
 
-    # 6. Non-GPU (Ascend / CPU) campaigns remain silently inactive
-    ascend_settings = json.loads(json.dumps(settings))
-    ascend_settings.pop("gpu_screening")
-    ascend_settings["conditions"]["runtime"] = "CANN"
-    ascend_settings["conditions"]["effective_config"]["gpu_sku"] = "Ascend910_9362"
-    assert screening.is_active(ascend_settings) is False
+
+def _gpu_settings():
+    config = settings()
+    config["conditions"].update(
+        runtime="vllm_cuda",
+        model="qwen3-8b",
+        precision="bf16",
+        topology="one-gpu",
+        effective_config={"gpu_sku": "L20X"},
+    )
+    return config
+
+
+@pytest.mark.parametrize("history", [{}, {"cold": [100]}])
+def test_prepared_settings_pass_full_service_validation(history, gpu_task):
+    config = _gpu_settings()
+    case = dict(gpu_task[-1], sku="L20X", history=history)
+    config["gpu_screening"] = prepare.prepare(
+        config, case, calibration={"anchors_digest": "legacy"}
+    )
+    _plan.validate_service_settings(config)
+    assert "anchors_digest" not in config["gpu_screening"]["calibration"]
+
+
+@pytest.mark.parametrize("mode", ["default", "l0", "multistage"])
+def test_real_session_detects_model_change(tmp_path, capsys, mode):
+    task = _make_service_campaign(tmp_path, capsys, "service")
+    task["config"].write_text(json.dumps(_gpu_settings()))
+    if mode != "default":
+        task["start"].extend(["--candidate-pre-check", mode])
+    repo = task["repo"]
+    layer = repo / "models/layer.py"
+    with layer.open("a") as out:
+        out.write("def forward(x):\n    return x.clone()\n")
+    box._git(repo, "commit", "-qam", "Model with clone")
+    begin(task)
+    layer.write_text(
+        "CONFIG = {'version': 'candidate', 'a': 60, 'b': 60, 'quality': 1}\n"
+        "def forward(x):\n    return x\n"
+    )
+    box._git(repo, "commit", "-qam", "Remove clone")
+    call(
+        task,
+        "round",
+        "--candidate",
+        repo,
+        "--hypothesis",
+        "Remove clone",
+        expected=2 if mode == "multistage" else 0,
+    )
+    root = task["root"]
+    record = json.loads((root / "state.json").read_bytes())["attempts"][-1]
+    aid = record["attempt_id"]
+    pred = _read_private(root, aid, "s1")["s1"]
+    assert pred["track"] == "graph" and pred["layer_edits"] == {"clone": -1}
+    if mode == "multistage":
+        # The CPU fixture supplies no S2 measurement. A failed settlement cannot train S1.
+        assert pred["buckets"] == ["R3_model_graph"]
+        assert record["assessment"]["verdict"] == "INCONCLUSIVE"
+        assert not screening._path(root, record, "feedback").exists()
+    else:
+        assert _read_private(root, aid, "feedback")["updates"][0]["fidelity"] == "s4"
+
+
+@pytest.mark.parametrize("mode", ["automatic", "prepared", "staged"])
+def test_refresh_uses_current_deployment_and_reference(campaign, mode):
+    from tests.apps.test_staged_evaluation import change_formal, configure
+
+    config = _gpu_settings()
+    root = campaign["root"]
+    staged = mode == "staged"
+    if mode == "prepared":
+        config["gpu_screening"] = prepare.prepare(
+            config,
+            dict(
+                model="qwen3-8b",
+                sku="L20X",
+                tp=1,
+                reuse=2,
+                steps=[{"phase": "decode", "lengths": [512]}],
+                history={"cold": [100.0]},
+            ),
+        )
+    if staged:
+        configure(campaign, limit=2, boundaries=(1,))
+        config["staged_evaluation"] = json.loads(campaign["config"].read_text())[
+            "staged_evaluation"
+        ]
+        change_formal(campaign, conditions=config["conditions"], gpu_screening={"noise": 0.08})
+        config["gpu_screening"] = {"enabled": False}
+    campaign["config"].write_text(json.dumps(config))
+    begin(campaign)
+    submit(campaign, version="one", a=90)
+    if staged:
+        extra = ["--next-stage"]
+    else:
+        path = root.parent / "updated.json"
+        path.write_text(json.dumps(dict(config["conditions"], id="updated", workload="updated")))
+        extra = ["--conditions", path]
+    call(campaign, "refresh-references", "--reason", "Update workload", *extra)
+    records = json.loads((root / "state.json").read_bytes())["attempts"]
+    refresh = records[-1]
+    engine = AdaptiveS1Engine.load(screening._adaptive_path(root, refresh))
+    assert engine.lineage_head_id == refresh["execution"]["references"][-1]["attempt_id"]
+    assert engine.lineage_head_id.endswith("-parent")
+    assert (
+        _read_private(root, refresh["attempt_id"], "reference")["seconds"]
+        < refresh["elapsed_seconds"]
+    )
+    diagnose(campaign)
+    submit(campaign, version="two", a=80)
+    row = json.loads((root / "state.json").read_bytes())["attempts"][-1]
+    doc = _read_private(root, row["attempt_id"], "s1")
+    assert doc["s1"]["status"] == "completed"
+    if staged:
+        assert doc["protocol_id"] == "formal" and doc["s1"]["aci_quantile"] == 0.08
+    if mode == "prepared":
+        assert doc["charge_seconds"] == 0
+        assert doc["budget_seconds"] < 10
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Resident Box uses Unix sockets")
+def test_resident_box_learns_after_cleanup(tmp_path, monkeypatch):
+    leases = tmp_path / "leases"
+    monkeypatch.setenv("INFERRSI_BOX_LEASE_DIR", str(leases))
+    monkeypatch.setattr(box, "settings", _gpu_settings)
+    root, candidate = box._formal_box_screening_campaign(tmp_path, "failed_result")
+    try:
+        completed, _ = box._run_round_cli(root, candidate, leases)
+        row = json.loads((root / "state.json").read_bytes())["attempts"][-1]
+        assert completed.returncode == 0, completed.stderr
+        assert row["execution"]["evaluation_path"] == "box"
+        assert row["execution"]["cleanup_verified"] and row["selected"]
+        fb = _read_private(root, row["attempt_id"], "feedback")
+        assert fb["promoted"] and len(fb["updates"]) == 1
+        assert fb["updates"][0]["actual_relative_change"] == pytest.approx(-0.2)
+    finally:
+        box.retire_resident_box(root)
+
+
+def test_recovery_after_publication_interruption(gpu_task, tmp_path, monkeypatch):
+    plan, base, pending, _, _ = gpu_task
+    original = screening.durable_write_json
+
+    def interrupt(path, *args, **kwargs):
+        if path.name == "history.json":
+            raise InterruptedError
+        original(path, *args, **kwargs)
+
+    for record in (
+        _settled(base),
+        _settled(pending, selected=True, measurements=base["measurements"]),
+    ):
+        if record["kind"] == "round":
+            screening.predict(tmp_path, plan, pending)
+        with monkeypatch.context() as m:
+            m.setattr(screening, "durable_write_json", interrupt)
+            screening.record_settlement(tmp_path, plan, record)
+        assert screening._path(tmp_path, record, "reference").exists()
+        screening.record_settlement(tmp_path, plan, record)
+    (group,) = json.loads((tmp_path / ".private/gpu_s1/history.json").read_bytes())["groups"]
+    assert group["attempts"] == ["base", "r01"]
+    engine = AdaptiveS1Engine.load(screening._adaptive_path(tmp_path, pending))
+    assert engine.round_counter == 1 and engine.live_calibration.anchor_count == 4
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_interrupted_feedback_published_once(gpu_task, tmp_path, monkeypatch, persistent):
+    plan, base, pending, _, _ = gpu_task
+    original = screening.durable_write_json
+    failed = False
+
+    def interrupt(path, *args, **kwargs):
+        nonlocal failed
+        if path.name == "feedback.json" and (persistent or not failed):
+            failed = True
+            raise InterruptedError
+        original(path, *args, **kwargs)
+
+    screening.predict(tmp_path, plan, pending)
+    with monkeypatch.context() as m:
+        m.setattr(screening, "durable_write_json", interrupt)
+        screening.record_settlement(
+            tmp_path, plan, _settled(pending, measurements=base["measurements"])
+        )
+    assert failed and screening._path(tmp_path, pending, "feedback").exists() != persistent
+    later = dict(pending, attempt_id="r02")
+    screening.predict(tmp_path, plan, later)
+    screening.record_settlement(tmp_path, plan, _settled(later, measurements=base["measurements"]))
+    (group,) = json.loads((tmp_path / ".private/gpu_s1/history.json").read_bytes())["groups"]
+    assert group["attempts"] == ["r01", "r02"] and group["cold"] == [30, 30]
+    assert _read_private(tmp_path, "r01", "feedback")["updates"][0]["attempt_id"] == "r01"
+    assert AdaptiveS1Engine.load(screening._adaptive_path(tmp_path, pending)).round_counter == 2
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_promoted_parent_supersedes_frozen_source_and_l0_paths(gpu_task, tmp_path, explicit):
+    from inferrsi.harness.evaluator import _l1_timing
+
+    plan, _, pending, policy, _ = gpu_task
+    pending["parent"]["kind"] = "candidate"
+    candidate = tmp_path / pending["path"] / "candidate"
+    if explicit:
+        policy["graph"]["parent_source"] = (candidate / "model.py").read_text()
+    else:
+        del policy["graph"]
+        # model.py was changed in the parent and reverted to baseline in the candidate.
+        (tmp_path / ".private").mkdir()
+        for aid, changed in (("base", "model.py"), ("r01", "scheduler.py")):
+            handoff = dict(
+                attempt_id=aid,
+                baseline_id="original",
+                snapshot_id=aid,
+                route={"file_buckets": {changed: ["R3_model_graph"]}},
+            )
+            _l1_timing.evidence_path(tmp_path, aid, "l0").write_text(
+                json.dumps({"handoff": handoff})
+            )
+            _l1_timing.evidence_path(tmp_path, aid, "admission").write_text(
+                json.dumps({"snapshot_id": aid})
+            )
+    screening.predict(tmp_path, plan, pending)
+    assert _read_private(tmp_path, "r01", "s1")["s1"]["layer_edits"]["clone"] == -1
+
+
+def test_cold_fallback_replaces_hot_skip_and_preserves_route(gpu_task, tmp_path):
+    plan, _, pending, policy, _ = gpu_task
+    policy["skip_hot_switch"] = True
+    screening.predict(tmp_path, plan, pending, box=True, hot=True)
+    assert _read_private(tmp_path, "r01", "s1")["s1"]["reason"] == "hot_switch"
+    screening.begin(tmp_path, plan, pending, ["R3_model_graph"])
+    doc = _read_private(tmp_path, "r01", "s1")
+    assert doc["startup"] == "cold"
+    assert doc["s1"]["buckets"] == ["R3_model_graph"] and doc["s1"]["track"] == "graph"
+
+
+def test_scheduler_reprices_promoted_parent_and_charges_full_cost(gpu_task, tmp_path, monkeypatch):
+    plan, base, pending, policy, _ = gpu_task
+    del policy["graph"]
+    policy["window"] = {
+        "phase": "decode",
+        "entry": "scheduler.py",
+        "requests": [{"length": 512}, {"length": 512}],
+        "parent_batches": [[0], [1]],
+    }
+    policy["steps"].append({"phase": "decode", "lengths": [512]})
+    (tmp_path / pending["path"] / "candidate/scheduler.py").write_text(
+        "def evaluate(a,b): return [[0,1]]"
+    )
+    batches = [[0, 1]]
+    monkeypatch.setattr(artifact_sandbox, "replay", lambda *a, **kw: [batches])
+    screening.begin(tmp_path, plan, pending, ["R2_scheduler"])
+    promoted = _settled(pending, selected=True, measurements=base["measurements"])
+    screening.record_settlement(tmp_path, plan, promoted)
+    # Both schedulers now split the requests under the updated cost table.
+    batches = [[0], [1]]
+    later = dict(
+        pending,
+        attempt_id="r02",
+        parent=dict(
+            pending,
+            path="attempts/r01/candidate",
+            kind="candidate",
+            measurements=base["measurements"],
+        ),
+    )
+    history = tmp_path / ".private/gpu_s1/history.json"
+    data = json.loads(history.read_bytes())
+    data["groups"][0]["preparation_seconds"] = 1.25
+    history.write_text(json.dumps(data))
+    screening.begin(tmp_path, plan, later, ["R2_scheduler"])
+    row = _read_private(tmp_path, "r02", "s1")
+    assert row["preparation_seconds"] == 1.25 and row["charge_seconds"] == 0.125
+    assert row["s1"]["relative_change"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "verdict,quality,cleanup",
+    [("FAIL", False, True), ("INCONCLUSIVE", True, True), ("PASS", True, False)],
+)
+def test_unverified_results_do_not_write_history(gpu_task, tmp_path, verdict, quality, cleanup):
+    plan, base, pending, _, _ = gpu_task
+    row = _settled(pending, measurements=base["measurements"], cleanup_verified=cleanup)
+    row["assessment"].update(verdict=verdict, quality_passed=quality)
+    screening.record_settlement(tmp_path, plan, row)
+    assert not (tmp_path / ".private/gpu_s1").exists()
+
+
+def test_gpu_s1_reads_verified_kineto_and_rejects_other_bindings(gpu_task, tmp_path):
+    from inferrsi.harness.profiler import decode_profile
+    from inferrsi.harness.records.profile_evidence import retain_profile
+    from tests.harness.test_profile_evidence import _receipt
+
+    _, base, _, _, _ = gpu_task
+    raw = json.dumps(
+        {
+            "traceEvents": [
+                {
+                    "ph": "X",
+                    "cat": "kernel",
+                    "pid": 1,
+                    "tid": 2,
+                    "ts": 1,
+                    "dur": 9,
+                    "name": "cublas_gemm",
+                    "args": {"device": 0, "stream": 2},
+                },
+                {
+                    "ph": "X",
+                    "cat": "cpu_op",
+                    "pid": 2,
+                    "tid": 1,
+                    "ts": 1,
+                    "dur": 999,
+                    "name": "rms_norm",
+                },
+            ]
+        }
+    ).encode()
+    path = tmp_path / "capture"
+    path.write_bytes(raw)
+    receipt = _receipt(raw, decoder="kineto-summary-v1")
+    retain_profile(tmp_path, path, receipt, decode=decode_profile)
+    base["attempt_id"] = receipt.attempt_id
+    binding = dict(service_id=receipt.service_id, revision=receipt.revision)
+    profile = dict(
+        profile_evidence={"capture_id": receipt.capture_id},
+        binding=binding,
+        conditions=base["conditions"],
+    )
+    execution = dict(profile=profile, binding=binding)
+    assert screening._hotspots(tmp_path, execution, base)["gemm"] == 1.0
+    assert screening._hotspots(tmp_path, execution, dict(base, attempt_id="other")) is None
+
+
+def test_real_s4_task_without_sku_and_explicit_model_path(tmp_path):
+    from inferrsi.harness.executor.serving.gpu_s1 import get_model_spec
+    from inferrsi.harness.executor.serving.hardware import configure_hardware
+
+    config = _gpu_settings()
+    config["conditions"]["effective_config"] = {}
+    task = json.loads((Path(__file__).parents[2] / "trace/s4_vllm/task.json").read_bytes())
+    configure_hardware(config, task)
+    policy = screening.resolve_policy(config)
+    deploy = gpu_worker.parse_deployment(policy["identity"])
+    assert deploy.sku == "generic" and not deploy.cuda_graph
+    assert deploy.gpu_memory_utilization == 0.73
+    assert get_model_spec(deploy.model).hidden_size == 1536
+
+    folder = tmp_path / "local-model"
+    folder.mkdir()
+    (folder / "config.json").write_text(
+        json.dumps(
+            dict(
+                model_type="llama",
+                hidden_size=512,
+                num_hidden_layers=4,
+                intermediate_size=1024,
+                num_attention_heads=8,
+                num_key_value_heads=4,
+            )
+        )
+    )
+    config["conditions"].update(model="other", effective_config={"model_path": str(folder)})
+    assert screening.resolve_policy(config)["hf_config_path"] == str(folder / "config.json")
+    case = dict(
+        model="other",
+        sku="L20X",
+        tp=1,
+        reuse=1,
+        history={"cold": [10.0]},
+        steps=[{"phase": "decode", "lengths": [4]}],
+    )
+    assert prepare.prepare(config, case)["table"][0]["ms"] > 0
+    config["conditions"]["runtime"] = "cuda"
+    config["conditions"]["effective_config"] = {}
+    config["conditions"]["model"] = "qwen3-8b"
+    assert not screening.is_active(config)
+
+
+@pytest.mark.parametrize("flag", ["--enable-expert-parallel", "-ep", "--no-enable-expert-parallel"])
+def test_gpu_short_parallel_flags_and_expert_consistency(flag):
+    config = _gpu_settings()
+    config["conditions"]["effective_config"]["hardware_profile"] = dict(
+        devices=12, serve_args=["-tp", "2", "-pp=2", "-dp", "3", flag]
+    )
+    identity = screening.resolve_policy(config)["identity"]
+    dep = gpu_worker.parse_deployment(identity)
+    ep = 1 if flag.startswith("--no-") else 6
+    assert (dep.tp, dep.pp, dep.dp, dep.ep) == (2, 2, 3, ep)
+    with pytest.raises(ValueError, match="expert parallelism"):
+        gpu_worker.parse_deployment(dict(identity, ep=ep + 1))
+
+
+def test_pd_uses_each_roles_devices_and_launch_settings():
+    config = _gpu_settings()
+    profile = dict(
+        devices=3,
+        model="qwen3-8b",
+        prefill=dict(devices=2, parallelism={"tp": 2}, serve_args=["--tensor-parallel-size=2"]),
+        decode=dict(devices=1, parallelism={"tp": 1}, serve_args=["--enforce-eager"]),
+    )
+    config["conditions"]["effective_config"]["hardware_profile"] = profile
+    identity = screening.resolve_policy(config)["identity"]
+    assert gpu_worker.parse_deployment(identity).tp == 2
+    decode = gpu_worker.parse_deployment(identity, phase="decode")
+    assert decode.tp == 1 and not decode.cuda_graph
+    profile["devices"] = 4
+    assert not screening.is_active(config)
+
+
+def test_anchor_units_and_no_unrelated_minimize_fallback(gpu_task):
+    plan, base, _, policy, _ = gpu_task
+    opts = plan["evaluation_settings"]
+    opts["objectives"][0]["unit"] = ""
+    opts["objectives"][1]["unit"] = "requests"
+    assert not screening._extract_anchors_from_record(base, policy, opts)
+    opts["objectives"][0]["unit"] = "s"
+    (anchor,) = screening._extract_anchors_from_record(base, policy, opts)
+    assert anchor.observed_ms == 18000
+
+
+def test_deployment_and_kernel_artifacts_are_compared_as_data(gpu_task, tmp_path):
+    plan, _, pending, policy, _ = gpu_task
+    del policy["graph"]
+    before = tmp_path / pending["parent"]["path"]
+    after = tmp_path / pending["path"] / "candidate"
+    (after / "model.py").write_bytes((before / "model.py").read_bytes())
+    policy["deployment"] = {"entry": "deployment.json"}
+    (before / "deployment.json").write_text('{"cuda_graph":true}')
+    (after / "deployment.json").write_text('{"cuda_graph":false}')
+    screening.predict(tmp_path, plan, pending)
+    report = _read_private(tmp_path, "r01", "s1")["s1"]
+    assert report["track"] == "config" and report["relative_change"] > 0
+    del policy["deployment"]
+    policy["kernel"] = {"entry": "sample.ptxas"}
+    (before / "sample.ptxas").write_text("Used 20 registers, 0 bytes spill stores")
+    (after / "sample.ptxas").write_text("Used 28 registers, 16 bytes spill stores")
+    screening.begin(tmp_path, plan, dict(pending, attempt_id="r02"), ["R1_kernel"])
+    report = _read_private(tmp_path, "r02", "s1")["s1"]
+    assert report["track"] == "kernel" and report["resource_delta"]["n_regs"] == 8
+    assert report["reason"] == "increased_spills" and report["advice"] == "unknown"
+
+
+def test_large_graph_parser_timeout_preserves_attempt_budget(gpu_task, tmp_path, monkeypatch):
+    plan, _, pending, _, _ = gpu_task
+    source = tmp_path / pending["path"] / "candidate/model.py"
+    source.write_text("def f(x): return x.clone()\n" * 10000)
+
+    def timeout(cmd, *, timeout, **kwargs):
+        assert 0 < timeout <= 1.0
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    screening.predict(tmp_path, plan, pending, deadline=time.time() + 1)
+    assert _read_private(tmp_path, "r01", "s1")["s1"]["reason"] == "deadline"
+
+
+def test_large_model_after_128_files_and_symlink_guard(gpu_task, tmp_path):
+    plan, _, pending, policy, _ = gpu_task
+    del policy["graph"]
+    before = tmp_path / pending["parent"]["path"]
+    after = tmp_path / pending["path"] / "candidate"
+    for root in (before, after):
+        for i in range(130):
+            (root / f"a{i}.py").write_text("n = 1")
+        model = root / "model.py"
+        model.write_text("#" + "x" * 65536 + "\n" + model.read_text())
+    screening.predict(tmp_path, plan, pending)
+    assert _read_private(tmp_path, "r01", "s1")["s1"]["layer_edits"]["clone"] == -1
+    try:
+        (after / "alias.py").symlink_to(before / "model.py")
+    except OSError:
+        pytest.skip("Symbolic links unavailable")
+    with pytest.raises(ValueError):
+        screening._read(after, "alias.py")
+    with pytest.raises(ValueError):
+        screening._read(after, "../model.py")
+    policy["hf_config_path"] = str(after / "alias.py")
+    assert screening.resolve_policy(plan["evaluation_settings"]) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="S4 service isolation requires Linux")
+def test_multistage_box_reuses_service_and_learns_from_verified_s4(tmp_path, monkeypatch):
+    from tests.harness import test_s4
+
+    leases = tmp_path / "leases"
+    monkeypatch.setenv("INFERRSI_BOX_LEASE_DIR", str(leases))
+    monkeypatch.setattr(test_s4, "settings", _gpu_settings)
+    root, candidate = box._formal_box_screening_campaign(tmp_path, "s4")
+    try:
+        base = json.loads((root / "state.json").read_bytes())["attempts"][0]
+        path = screening._adaptive_path(root, base)
+        engine = AdaptiveS1Engine.load(path)
+        assert engine.baseline_calibration.anchor_count == 14
+        assert engine.baseline_calibration.status == "baseline_anchored"
+        for number, delay in enumerate((500, 70), start=1):
+            box._commit_engine(candidate, f"1 + value, {delay}", "scheduler")
+            completed, _ = box._run_round_cli(root, candidate, leases)
+            assert completed.returncode == 0, completed.stderr
+            row = json.loads((root / "state.json").read_bytes())["attempts"][-1]
+            doc = _read_private(root, row["attempt_id"], "s1")
+            assert doc["s1"]["buckets"] == ["R2_scheduler"]
+            hot = number == 2
+            assert row["execution"]["resident"]["reused"] is hot
+            assert doc["startup"] == ("hot" if hot else "cold")
+            fb = _read_private(root, row["attempt_id"], "feedback")
+            assert fb["promoted"] is hot
+            (update,) = fb["updates"]
+            assert (update["actual_relative_change"] < 0) is hot
+            engine = AdaptiveS1Engine.load(path)
+            assert engine.round_counter == number
+            assert engine.lineage_head_id == (row if hot else base)["attempt_id"]
+    finally:
+        box.retire_resident_box(root)

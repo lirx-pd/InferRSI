@@ -8,26 +8,22 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-
-def _elapsed(path: Path, observation: dict[str, Any]) -> float:
-    timing = path.with_suffix(".time.json")
-    if timing.is_file():
-        return float(json.loads(timing.read_bytes())["seconds"])
-    return float(observation.get("elapsed_seconds", 0.0))
+from inferrsi.harness.executor.serving.gpu_s1.adaptive import AdaptiveS1Engine
+from inferrsi.harness.records import service_io as io
 
 
 def report(root: Path) -> dict[str, Any]:
     """Summarize per-attempt GPU S1 predictions, feedback accuracy, and online learning curves."""
     rows: list[dict[str, Any]] = []
-    uses: Counter[tuple[Any, Any]] = Counter()
-    directory = root / ".private/gpu_s1"
-    history_path = directory / "history.json"
-    totals: dict[tuple[Any, Any], float] = {}
+    uses: Counter[tuple] = Counter()
+    directory = io.safe_path(root, ".private/gpu_s1")
+    history_path = io.safe_path(directory, "history.json")
+    totals: dict[tuple, float] = {}
     baseline_cals: list[dict[str, Any]] = []
 
     if history_path.is_file():
-        for group in json.loads(history_path.read_bytes()).get("groups", []):
-            key = (group["scope"].get("stage_id"), group.get("protocol_id", group["scope"].get("protocol_id")))
+        for group in io.read(history_path).get("groups", []):
+            key = (group["scope"].get("stage_id"), group.get("protocol_id"), group.get("scope_key"))
             if "preparation_seconds" in group:
                 totals[key] = float(group["preparation_seconds"])
             if "baseline_calibration" in group:
@@ -35,19 +31,21 @@ def report(root: Path) -> dict[str, Any]:
 
     if directory.is_dir():
         for path in sorted(directory.glob("*/s1.json")):
-            first = json.loads(path.read_bytes())
-            key = (first.get("stage_id"), first.get("protocol_id"))
+            attempt = io.safe_path(directory, path.parent.name)
+            first = io.read(path)
+            key = (first.get("stage_id"), first.get("protocol_id"), first.get("scope"))
             if "preparation_seconds" in first:
                 totals.setdefault(key, float(first["preparation_seconds"]))
             s1 = first.get("s1", {})
             if s1.get("status") == "skipped":
                 continue
-            fb_path = path.with_name("feedback.json")
-            fb = json.loads(fb_path.read_bytes()) if fb_path.is_file() else {}
+            fb_path = io.safe_path(attempt, "feedback.json")
+            fb = io.read(fb_path) if fb_path.is_file() else {}
             last_upd = fb.get("updates", [{}])[-1] if fb.get("updates") else {}
             uses[key] += 1
             rows.append(
                 {
+                    "scope": first.get("scope"),
                     "stage_id": first.get("stage_id"),
                     "protocol_id": first.get("protocol_id"),
                     "attempt_id": first["attempt_id"],
@@ -62,21 +60,22 @@ def report(root: Path) -> dict[str, Any]:
                     "s1_relative_change": s1.get("relative_change"),
                     "s1_uncertainty": s1.get("uncertainty"),
                     "aci_quantile": s1.get("aci_quantile"),
-                    "audit_sampled": s1.get("audit_sampled", False),
+                    "s3_relative_change": last_upd.get("s3_relative_change"),
                     "actual_relative_change": last_upd.get("actual_relative_change"),
                     "abs_error": last_upd.get("abs_error"),
                     "prior_abs_error": last_upd.get("prior_abs_error"),
                     "promoted": fb.get("promoted", False),
-                    "s1_seconds": _elapsed(path, first),
+                    "s1_seconds": float(first.get("elapsed_seconds", 0.0)),
                     "preparation_seconds": float(first.get("preparation_seconds", 0.0)),
-                    "limit_seconds": float(first.get("budget_seconds", 0.0)) + float(first.get("charge_seconds", 0.0)),
+                    "limit_seconds": float(first.get("budget_seconds", 0.0))
+                    + float(first.get("charge_seconds", 0.0)),
                 }
             )
 
     for row in rows:
-        key = (row["stage_id"], row["protocol_id"])
+        key = (row["stage_id"], row["protocol_id"], row["scope"])
         count = uses[key]
-        share = row["preparation_seconds"] / count if count else 0.0
+        share = totals.get(key, 0.0) / count
         total = share + row["s1_seconds"]
         row.update(
             consumers=count,
@@ -85,10 +84,11 @@ def report(root: Path) -> dict[str, Any]:
             over_budget=total > row["limit_seconds"],
         )
 
-    for (stage, protocol), seconds in totals.items():
-        if not uses[stage, protocol] and seconds:
+    for (stage, protocol, scope), seconds in totals.items():
+        if not uses[stage, protocol, scope] and seconds:
             rows.append(
                 {
+                    "scope": scope,
                     "stage_id": stage,
                     "protocol_id": protocol,
                     "consumers": 0,
@@ -99,10 +99,8 @@ def report(root: Path) -> dict[str, Any]:
             )
 
     # Load persisted AdaptiveS1Engine progress summaries across deployment scopes
-    from inferrsi.harness.executor.serving.gpu_s1.adaptive import AdaptiveS1Engine
-
     adaptive_summaries: list[dict[str, Any]] = []
-    adaptive_dir = directory / "adaptive"
+    adaptive_dir = io.safe_path(directory, "adaptive")
     if adaptive_dir.is_dir():
         for state_file in sorted(adaptive_dir.glob("*.json")):
             engine = AdaptiveS1Engine.load(state_file)

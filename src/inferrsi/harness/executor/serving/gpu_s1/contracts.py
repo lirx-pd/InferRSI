@@ -1,8 +1,4 @@
-"""Shared immutable contracts, data schemas, and validation primitives for gpu-s1-estimator.
-
-Pure Python standard library only. Zero imports from vLLM, PyTorch, Triton, or InferRSI.
-All wire formats stay strictly compatible with InferRSI's S1 screening protocol (PR #1886/#1899).
-"""
+"""GPU deployment, step cost and calibration records for CPU screening."""
 
 from __future__ import annotations
 
@@ -21,11 +17,21 @@ CalibrationStatus = Literal["uncalibrated_roofline", "baseline_anchored", "silic
 
 
 def is_positive_finite(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0.0
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0.0
+    )
 
 
 def is_nonnegative_finite(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0.0
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0.0
+    )
 
 
 def is_finite_number(value: Any) -> bool:
@@ -66,7 +72,7 @@ def classify_advice(relative_change: float | None, noise: float = 0.03) -> Advic
 
 @dataclass(frozen=True)
 class HardwareSpec:
-    """Parametric NVIDIA GPU hardware specification (supports L4/L20/L20X/L40S/A100/H100/H200/B200)."""
+    """Throughput, bandwidth and latency parameters for one GPU."""
 
     sku: str
     sm_arch: int  # e.g. 80 (A100), 89 (L4/L20/L20X/L40S/4090), 90 (H100/H200), 100 (B200)
@@ -89,16 +95,6 @@ class HardwareSpec:
     launch_overhead_cudagraph_us: float = 1.5
     host_sync_penalty_us: float = 35.0
     graph_break_penalty_us: float = 120.0
-    # SM occupancy architecture limits (for exact <cuda_occupancy.h> calculation)
-    max_threads_per_sm: int = 2048
-    max_warps_per_sm: int = 64
-    max_blocks_per_sm: int = 32
-    max_regs_per_sm: int = 65536
-    max_regs_per_thread: int = 255
-    reg_alloc_unit: int = 256  # registers per warp allocation granularity
-    max_smem_per_sm_bytes: int = 167936  # 164 KB default; 100KB SM89, 228KB SM90, 233KB SM100
-    max_smem_per_block_bytes: int = 167936
-    warp_schedulers_per_sm: int = 4
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -110,7 +106,7 @@ class HardwareSpec:
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Architecture metadata parsed from standard HuggingFace config.json (+ optional quant config)."""
+    """Model dimensions from a Hugging Face configuration or a built-in preset."""
 
     name: str
     num_hidden_layers: int
@@ -200,7 +196,7 @@ class StepSpec:
     def validate(self) -> None:
         if self.phase not in ("prefill", "decode", "mix"):
             raise ValueError(f"Unsupported phase: {self.phase!r}")
-        if self.prefix < 0:
+        if type(self.prefix) is not int or self.prefix < 0:
             raise ValueError(f"prefix must be >= 0, got {self.prefix}")
         if self.prefill_prefixes and (
             len(self.prefill_prefixes) != len(self.prefill_tokens)
@@ -220,7 +216,10 @@ class StepSpec:
         else:
             if not (self.prefill_tokens or self.decode_contexts or self.lengths):
                 raise ValueError("mix step requires prefill_tokens, decode_contexts, or lengths")
-            if any(type(x) is not int or x <= 0 for x in (*self.prefill_tokens, *self.decode_contexts, *self.lengths)):
+            if any(
+                type(x) is not int or x <= 0
+                for x in (*self.prefill_tokens, *self.decode_contexts, *self.lengths)
+            ):
                 raise ValueError("All token counts in mix step must be positive ints")
 
     def to_dict(self) -> dict[str, Any]:
@@ -242,13 +241,23 @@ class StepSpec:
         step = cls(
             phase=data["phase"],
             lengths=tuple(data.get("lengths", ())),
-            prefix=int(data.get("prefix", 0)),
+            prefix=data.get("prefix", 0),
             prefill_tokens=tuple(data.get("prefill_tokens", ())),
             prefill_prefixes=tuple(data.get("prefill_prefixes", ())),
             decode_contexts=tuple(data.get("decode_contexts", ())),
         )
         step.validate()
         return step
+
+
+def edit_scale(key: str, num_layers: int) -> float:
+    """Convert a measured edit in microseconds to milliseconds for the full step."""
+    return (1 if key == "graph_break" else num_layers) / 1000.0
+
+
+def graph_cliffs(syncs, breaks, reasons=()):
+    counts = {"added_host_syncs": syncs, "added_graph_breaks": breaks}
+    return tuple(k for k in dict.fromkeys((*reasons, *counts)) if counts.get(k, 1) > 0)
 
 
 @dataclass(frozen=True)
@@ -288,11 +297,20 @@ class OpDeltaOverlay:
             return {}
         if self.layer_edits:
             return self.layer_edits
-        if self.source != "graph_diff" and self.delta_kernel_launches_per_layer and not any((
-            self.delta_host_syncs_per_step, self.delta_graph_breaks_per_step,
-            self.delta_bytes_per_layer, self.delta_flops_per_layer,
-            self.delta_bytes_per_token, self.delta_flops_per_token,
-        )):
+        if (
+            self.source != "graph_diff"
+            and self.delta_kernel_launches_per_layer
+            and not any(
+                (
+                    self.delta_host_syncs_per_step,
+                    self.delta_graph_breaks_per_step,
+                    self.delta_bytes_per_layer,
+                    self.delta_flops_per_layer,
+                    self.delta_bytes_per_token,
+                    self.delta_flops_per_token,
+                )
+            )
+        ):
             return {"launch": self.delta_kernel_launches_per_layer}
         return {}
 
@@ -308,17 +326,36 @@ class OpDeltaOverlay:
         for k, v in other.op_runtime_multipliers.items():
             mults[k] = mults.get(k, 1.0) * v
         feats = dict(self.features)
-        feats.update(other.features)
+        for key, value in other.features.items():
+            feats[key] = feats.get(key, 0.0) + value
         reference = max(self.reference_tokens, other.reference_tokens)
         left_bytes, left_flops = self.layer_cost(reference)
         right_bytes, right_flops = other.layer_cost(reference)
         left, right = self.measured_edits(), other.measured_edits()
-        # A partial match would discard unrelated analytic costs in the other overlay.
+
+        def complete(delta, edits):
+            return edits or not any(
+                (
+                    delta.delta_bytes_per_layer,
+                    delta.delta_bytes_per_token,
+                    delta.delta_flops_per_layer,
+                    delta.delta_flops_per_token,
+                    delta.delta_kernel_launches_per_layer,
+                    delta.delta_host_syncs_per_step,
+                    delta.delta_graph_breaks_per_step,
+                    delta.op_runtime_multipliers,
+                )
+            )
+
+        # An unchanged second file must not erase measured edits in the first.
         edits = {}
-        if left and right:
+        if complete(self, left) and complete(other, right):
             edits = {k: left.get(k, 0) + right.get(k, 0) for k in left.keys() | right.keys()}
+        sources = {self.source, other.source} - {"none"}
+        syncs = self.delta_host_syncs_per_step + other.delta_host_syncs_per_step
+        breaks = self.delta_graph_breaks_per_step + other.delta_graph_breaks_per_step
         return OpDeltaOverlay(
-            source="merged",
+            source=next(iter(sources)) if len(sources) == 1 else "merged",
             layer_edits={k: v for k, v in edits.items() if v},
             reference_tokens=reference,
             delta_bytes_per_token=self.delta_bytes_per_token + other.delta_bytes_per_token,
@@ -328,14 +365,14 @@ class OpDeltaOverlay:
             delta_kernel_launches_per_layer=(
                 self.delta_kernel_launches_per_layer + other.delta_kernel_launches_per_layer
             ),
-            delta_host_syncs_per_step=self.delta_host_syncs_per_step + other.delta_host_syncs_per_step,
-            delta_graph_breaks_per_step=(
-                self.delta_graph_breaks_per_step + other.delta_graph_breaks_per_step
-            ),
+            delta_host_syncs_per_step=syncs,
+            delta_graph_breaks_per_step=breaks,
             op_runtime_multipliers=mults,
             hotspot_family=other.hotspot_family or self.hotspot_family,
-            hotspot_share=other.hotspot_share if other.hotspot_share is not None else self.hotspot_share,
-            cliff_reasons=tuple(dict.fromkeys((*self.cliff_reasons, *other.cliff_reasons))),
+            hotspot_share=other.hotspot_share
+            if other.hotspot_share is not None
+            else self.hotspot_share,
+            cliff_reasons=graph_cliffs(syncs, breaks, self.cliff_reasons + other.cliff_reasons),
             features=feats,
         )
 
@@ -366,7 +403,6 @@ class CalibrationProfile:
     anchor_count: int = 0
     loo_mape: float | None = None
     fit_mape: float | None = None
-    anchors_digest: str = ""
     # Optional Kineto-extracted hotspot shares: {"attention": 0.42, "gemm": 0.38, ...}
     hotspot_shares: dict[str, float] = field(default_factory=dict)
     # Measured minimum baseline step time for this model and eager execution environment.
@@ -381,8 +417,13 @@ class CalibrationProfile:
         for rows in self.incremental_costs_us.values():
             previous = 0
             for row in rows:
-                if not all(is_nonnegative_finite(v) for v in row.values()) or row.get("tokens", 0) <= previous:
-                    raise ValueError("Incremental costs require increasing token counts and finite nonnegative times")
+                if (
+                    not all(is_nonnegative_finite(v) for v in row.values())
+                    or row.get("tokens", 0) <= previous
+                ):
+                    raise ValueError(
+                        "Expected increasing token counts and finite nonnegative times"
+                    )
                 previous = row["tokens"]
 
     def to_dict(self) -> dict[str, Any]:
@@ -395,6 +436,7 @@ class CalibrationProfile:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CalibrationProfile:
         copied = dict(data)
+        copied.pop("anchors_digest", None)
         copied["hotspot_shares"] = dict(copied.get("hotspot_shares", {}))
         return cls(**copied)
 
@@ -437,7 +479,9 @@ class StepCostRow:
     lengths: tuple[int, ...]
     prefix: int
     ms: float
-    bottleneck: str  # "compute" | "memory_bandwidth" | "communication" | "launch_overhead" | "mixed"
+    bottleneck: (
+        str  # "compute" | "memory_bandwidth" | "communication" | "launch_overhead" | "mixed"
+    )
     calibration: CalibrationStatus
     # Detailed breakdown for standalone analysis & residual calibration
     compute_ms: float = 0.0
@@ -457,8 +501,14 @@ class StepCostRow:
 
     def to_inferrsi_row(self) -> dict[str, Any]:
         """Retain the six baseline fields and preserve explicit mixed shapes."""
-        shape = StepSpec(self.phase, self.lengths, self.prefix, self.prefill_tokens,
-                         self.prefill_prefixes, self.decode_contexts)
+        shape = StepSpec(
+            self.phase,
+            self.lengths,
+            self.prefix,
+            self.prefill_tokens,
+            self.prefill_prefixes,
+            self.decode_contexts,
+        )
         return {
             **shape.to_dict(),
             "ms": self.ms,

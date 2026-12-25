@@ -1894,14 +1894,9 @@ def _advance_pre_check(
     if not pc["allow_downstream"]:
         return _stop_static_round(root, plan, state, pending)
     if (owns_scan_lock and frozen and pc.get("candidate_pre_check") == _screening.LEVEL
+            and "mindie_screening" in plan.get("evaluation_settings", {})
             and not plan.get("box_round") and pc.get("s2") != "device"):
-        eval_settings = plan.get("evaluation_settings", {})
-        if "mindie_screening" in eval_settings:
-            return None
-        from ..executor.serving import _gpu_s1
-
-        if _gpu_s1.is_active(eval_settings, plan=plan):
-            return None
+        return None
     return _dispatch_downstream_after_precheck(
         root, plan, state, pending, assess, outer_deadline
     )
@@ -1994,15 +1989,9 @@ def _continue_l1_round(root, view, assess=None, *, cancel=None):
                         min(pc["evaluation_deadline"], pc["search_deadline"]),
                     )
             if pc["phase"] == "settled":
-                eval_settings = plan.get("evaluation_settings", {})
-                if "mindie_screening" in eval_settings:
-                    from ..executor.serving import _mindie
+                from ..executor.serving import _mindie
 
-                    _mindie.predict(root, plan, pending)
-                from ..executor.serving import _gpu_s1
-
-                if _gpu_s1.is_active(eval_settings, plan=plan):
-                    _gpu_s1.predict(root, plan, pending)
+                _mindie.predict(root, plan, pending)
 
     if wait_l0_deadline is not None:
         return _wait_for_l1_static_deadline(
@@ -3204,11 +3193,7 @@ def _service_settle(root, plan, state, pending, execution, *, cancel_reason=None
         any(domain not in COMMAND_DOMAIN_CLEAR for domain in short_checks.values())
         or not _service_cleanup_confirmed(root, state, {**pending, "execution": execution})
     )
-    eval_settings = plan["evaluation_settings"]
-    deferred = (
-        eval_settings.get("mindie_screening", {}).get("deferred")
-        or eval_settings.get("gpu_screening", {}).get("deferred")
-    )
+    deferred = plan["evaluation_settings"].get("mindie_screening", {}).get("deferred")
     if checks_pending or (deferred and _service_preparation_pending(root, pending)):
         state["state"] = "blocked"
         atomic_write_json(root / "state.json", state)
@@ -3266,10 +3251,6 @@ def _service_settle(root, plan, state, pending, execution, *, cancel_reason=None
                 initial_reference=choice, comparison_parent=choice, best=choice, state="active"
             )
             _service_establish_guard(plan, state)
-            from ..executor.serving import _gpu_s1
-
-            if _gpu_s1.is_active(plan.get("evaluation_settings", {}), plan=plan):
-                _gpu_s1.calibrate_from_baseline(root, plan, record)
         else:
             state["state"] = "blocked"
     elif kind == "refresh":
@@ -3294,10 +3275,6 @@ def _service_settle(root, plan, state, pending, execution, *, cancel_reason=None
             )
             state["stagnation"].update(consecutive=0, notified=False)
             _service_establish_guard(plan, state)
-            from ..executor.serving import _gpu_s1
-
-            if _gpu_s1.is_active(plan.get("evaluation_settings", {}), plan=plan):
-                _gpu_s1.calibrate_from_baseline(root, plan, record)
         else:
             state["state"] = "active" if cancel_reason else "blocked"
     elif kind == "round":
@@ -3318,10 +3295,6 @@ def _service_settle(root, plan, state, pending, execution, *, cancel_reason=None
                     comparison_parent=choice,
                     requires_current_conditions_acceptance=False,
                 )
-        from ..executor.serving import _gpu_s1
-
-        if _gpu_s1.is_active(plan.get("evaluation_settings", {}), plan=plan):
-            _gpu_s1.record_settlement(root, plan, record)
         state["state"] = "blocked" if verdict == "INCONCLUSIVE" else "active"
         if verdict == "PASS":
             state["stagnation"].update(consecutive=0, notified=False)
@@ -3367,6 +3340,9 @@ def _service_settle(root, plan, state, pending, execution, *, cancel_reason=None
                          stop_reason=record["hypothesis"] if record.get("end_search") else reason)
         elif not record.get("admission_failure"):
             state["state"] = "blocked"
+    from ..executor.serving import _gpu_s1
+
+    _gpu_s1.record_settlement(root, plan, record)
     _service_account_capture(root, state, pending, record["execution"])
     state["last_profiling_error"] = record["execution"].get("profiling_error")
     state["attempts"].append(record)
@@ -3534,11 +3510,8 @@ def _service_preparation_pending(root, attempt):
 
     if attempt.get("kind") != "baseline":
         return False
-    for namespace in ("mindie", "gpu_s1"):
-        domain = command_domain(root, f".private/{namespace}/{attempt['attempt_id']}", "simulation")
-        if domain is not None and domain not in COMMAND_DOMAIN_CLEAR:
-            return True
-    return False
+    domain = command_domain(root, f".private/mindie/{attempt['attempt_id']}", "simulation")
+    return domain is not None and domain not in COMMAND_DOMAIN_CLEAR
 
 
 def _service_short_check_domains(root, attempt, execution=None):

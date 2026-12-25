@@ -20,6 +20,7 @@ from .contracts import (
     StepCostRow,
     StepSpec,
     classify_advice,
+    edit_scale,
     normalize_dtype,
 )
 from .specs import get_hardware_spec, get_model_spec
@@ -84,7 +85,11 @@ def _resolve_quant_physics(
     if q in ("", "none", "bf16", "fp16", "fp32"):
         if q in ("bf16", "fp16", "fp32"):
             q_bytes = _dtype_bytes(q)
-            q_tflops = hardware.fp32_tflops if q == "fp32" else (hardware.bf16_tflops if q == "bf16" else hardware.fp16_tflops)
+            q_tflops = (
+                hardware.fp32_tflops
+                if q == "fp32"
+                else (hardware.bf16_tflops if q == "bf16" else hardware.fp16_tflops)
+            )
             return q_bytes, res_bytes, q_tflops, attn_tflops
         return res_bytes, res_bytes, base_compute, attn_tflops
 
@@ -97,13 +102,13 @@ def _resolve_quant_physics(
         return 1.0, 1.0, tflops, attn_tflops
 
     if q in ("w4a8", "w4a8_dynamic", "w4a8c8"):
-        # 4-bit weights (+ group-128 scale overhead), 8-bit activations; slight dequant discount on compute
+        # W4A8 includes group-128 scales and a dequantization discount.
         base_8b = hardware.fp8_tflops if hardware.fp8_tflops > 0.0 else hardware.int8_tops
         tflops = (base_8b * 0.90) if base_8b > 0.0 else (base_fp16_tflops * 0.88)
         return 0.53125, 1.0, tflops, attn_tflops
 
     if q in ("w4a16", "awq", "gptq", "int4", "marlin"):
-        # 4-bit weights (+ group-128 scale/zero overhead), FP16/BF16 Tensor Core compute with dequant overhead
+        # W4A16 includes group-128 scales and dequantization overhead.
         return 0.53125, res_bytes, base_fp16_tflops * 0.88, attn_tflops
 
     if q in ("nvfp4", "fp4"):
@@ -154,12 +159,17 @@ class StepCostOracle:
                 f"gpu_memory_utilization must be in (0, 1], got {deployment.gpu_memory_utilization}"
             )
 
+        self.decode_oracle = None
         self.deployment = deployment
-        self.hardware = hardware if hardware is not None else get_hardware_spec(
-            deployment.sku, custom_path=custom_hw_path
+        self.hardware = (
+            hardware
+            if hardware is not None
+            else get_hardware_spec(deployment.sku, custom_path=custom_hw_path)
         )
-        self.model = model if model is not None else get_model_spec(
-            deployment.model, hf_config_path=hf_config_path
+        self.model = (
+            model
+            if model is not None
+            else get_model_spec(deployment.model, hf_config_path=hf_config_path)
         )
         self.calibration = calibration if calibration is not None else CalibrationProfile()
 
@@ -169,11 +179,15 @@ class StepCostOracle:
             self._gemm_tflops,
             self._attn_tflops,
         ) = _resolve_quant_physics(self.hardware, deployment.precision, deployment.quantization)
-        self._res_bytes = _dtype_bytes(deployment.precision)
+        self.activation_bytes = _dtype_bytes(deployment.precision)
         self._kv_dtype = deployment.effective_kv_dtype()
         self._kv_bytes = _dtype_bytes(self._kv_dtype)
         # FlashAttention-3 FP8 support on Hopper/Blackwell when KV cache is FP8
-        if self._kv_dtype == "fp8" and self.hardware.sm_arch >= 90 and self.hardware.fp8_tflops > 0.0:
+        if (
+            self._kv_dtype == "fp8"
+            and self.hardware.sm_arch >= 90
+            and self.hardware.fp8_tflops > 0.0
+        ):
             self._attn_tflops = self.hardware.fp8_tflops * 0.78
 
     def _layers_per_gpu(self) -> float:
@@ -254,7 +268,9 @@ class StepCostOracle:
             + (dense_layers_gpu + moe_layers_gpu) * (2.0 * h)
             + moe_layers_gpu * router_params
         )
-        total_bytes = layer_quant_params * self._weight_bytes + unquant_params * self._res_bytes
+        total_bytes = (
+            layer_quant_params * self._weight_bytes + unquant_params * self.activation_bytes
+        )
         return total_bytes / float(1024**3)
 
     def kv_capacity_blocks(self) -> int:
@@ -339,7 +355,9 @@ class StepCostOracle:
 
         if step.prefill_tokens or step.decode_contexts:
             for idx, q_len in enumerate(step.prefill_tokens):
-                pref = step.prefill_prefixes[idx] if idx < len(step.prefill_prefixes) else step.prefix
+                pref = (
+                    step.prefill_prefixes[idx] if idx < len(step.prefill_prefixes) else step.prefix
+                )
                 active_tokens += q_len
                 attn_pairs_prefill += float(q_len) * (float(pref) + 0.5 * float(q_len))
                 kv_read_tokens += pref + q_len
@@ -414,7 +432,9 @@ class StepCostOracle:
         eff_fp32_flops_ms = max(1e-6, hw.fp32_tflops * hw.default_compute_eff * 1e9)
         eff_hbm_bytes_ms = max(1e-6, hw.hbm_bw_gb_s * hw.default_memory_eff * 1e6)
         # Bidirectional interconnect -> unidirectional send/recv link bandwidth per GPU
-        eff_comm_unidir_bytes_ms = max(1e-6, (hw.interconnect_bw_gb_s * 0.5) * hw.default_comm_eff * 1e6)
+        eff_comm_unidir_bytes_ms = max(
+            1e-6, (hw.interconnect_bw_gb_s * 0.5) * hw.default_comm_eff * 1e6
+        )
 
         # 1. GEMM family: attention projections + dense MLP + LM head
         attn_proj_params = self._attn_proj_params_per_layer_gpu()
@@ -431,8 +451,8 @@ class StepCostOracle:
         gemm_bytes = (
             layers * (attn_proj_params * self._weight_bytes + attn_proj_act_bytes)
             + dense_layers * (dense_mlp_params * self._weight_bytes + dense_mlp_act_bytes)
-            + lm_head_params * self._res_bytes
-            + num_seqs * (h + float(m.vocab_size) / tp) * self._res_bytes
+            + lm_head_params * self.activation_bytes
+            + num_seqs * (h + float(m.vocab_size) / tp) * self.activation_bytes
         )
 
         # 2. MoE family (only when num_experts > 1)
@@ -460,15 +480,17 @@ class StepCostOracle:
             moe_weight_bytes_layer = (
                 e_active_gpu * expert_params_single * self._weight_bytes
                 + shared_params_gpu * self._weight_bytes
-                + h * e_tot * self._res_bytes
+                + h * e_tot * self.activation_bytes
             )
-            moe_act_bytes_layer = (
-                (routed_tokens / ep) * k_top * (h + 2.0 * (i_moe / expert_tp) + h) * self._act_bytes
-                + (
-                    t_active * float(m.num_shared_experts) * (h + 2.0 * (i_moe / tp) + h) * self._act_bytes
-                    if m.num_shared_experts > 0
-                    else 0.0
-                )
+            moe_act_bytes_layer = (routed_tokens / ep) * k_top * (
+                h + 2.0 * (i_moe / expert_tp) + h
+            ) * self._act_bytes + (
+                t_active
+                * float(m.num_shared_experts)
+                * (h + 2.0 * (i_moe / tp) + h)
+                * self._act_bytes
+                if m.num_shared_experts > 0
+                else 0.0
             )
             moe_bytes = moe_layers * (moe_weight_bytes_layer + moe_act_bytes_layer)
 
@@ -483,21 +505,25 @@ class StepCostOracle:
                 2.0 * attn_pairs_prefill * n_q_gpu * (d_nope + d_rope + d_v)
                 + 2.0 * attn_pairs_decode * n_q_gpu * (2.0 * r_kv + d_rope)
             )
-            attn_qo_bytes = layers * (t_active * n_q_gpu * (d_nope + d_rope + d_v) * self._res_bytes)
+            attn_qo_bytes = layers * (
+                t_active * n_q_gpu * (d_nope + d_rope + d_v) * self.activation_bytes
+            )
         else:
             attn_flops = layers * (4.0 * (attn_pairs_prefill + attn_pairs_decode) * n_q_gpu * d)
-            attn_qo_bytes = layers * (2.0 * t_active * n_q_gpu * d * self._res_bytes)
+            attn_qo_bytes = layers * (2.0 * t_active * n_q_gpu * d * self.activation_bytes)
 
         attn_kv_read_bytes = layers * kv_read_tokens * kv_bytes_per_tok_layer
         attn_bytes = attn_qo_bytes + attn_kv_read_bytes
 
         # 4. KV cache management (reshape_and_cache writes + block-table indexing)
-        kv_cache_flops = layers * (kv_write_tokens * kv_bytes_per_tok_layer / max(0.5, self._kv_bytes))
+        kv_cache_flops = layers * (
+            kv_write_tokens * kv_bytes_per_tok_layer / max(0.5, self._kv_bytes)
+        )
         kv_cache_bytes = layers * (2.0 * kv_write_tokens * kv_bytes_per_tok_layer)
 
         # 5. Norm family (2 RMSNorms per layer + final norm)
         norm_flops = (2.0 * layers + 1.0) * (5.0 * t_active * h)
-        norm_bytes = (2.0 * layers + 1.0) * (3.0 * t_active * h * self._res_bytes)
+        norm_bytes = (2.0 * layers + 1.0) * (3.0 * t_active * h * self.activation_bytes)
 
         # 6. RoPE family
         if m.is_mla:
@@ -505,25 +531,22 @@ class StepCostOracle:
         else:
             rope_elems = t_active * (n_q_gpu + n_kv_gpu) * d
         rope_flops = layers * (6.0 * rope_elems)
-        rope_bytes = layers * (2.0 * rope_elems * self._res_bytes)
+        rope_bytes = layers * (2.0 * rope_elems * self.activation_bytes)
 
         # 7. Other family (SiLU/GeLU activation, residual adds, embedding lookup)
         act_width = (i_dense / tp) if dense_layers > 0.0 else 0.0
-        other_flops = (
-            dense_layers * (4.0 * t_active * act_width)
-            + layers * (2.0 * t_active * h)
-        )
+        other_flops = dense_layers * (4.0 * t_active * act_width) + layers * (2.0 * t_active * h)
         other_bytes = (
-            dense_layers * (3.0 * t_active * act_width * self._res_bytes)
-            + layers * (2.0 * t_active * h * self._res_bytes)
-            + t_active * h * self._res_bytes
+            dense_layers * (3.0 * t_active * act_width * self.activation_bytes)
+            + layers * (2.0 * t_active * h * self.activation_bytes)
+            + t_active * h * self.activation_bytes
         )
 
         # 8. Communication family (TP AllReduce + EP All-to-All + PP P2P)
         comm_ms = 0.0
         comm_bytes = 0.0
         if dep.tp > 1:
-            ar_msg_bytes = t_active * h * self._res_bytes
+            ar_msg_bytes = t_active * h * self.activation_bytes
             ring_vol = 2.0 * ((tp - 1.0) / tp) * ar_msg_bytes
             ar_bw_ms = ring_vol / eff_comm_unidir_bytes_ms
             ar_lat_ms = (hw.interconnect_latency_us * (1.0 + 0.15 * math.log2(tp))) / 1000.0
@@ -533,7 +556,7 @@ class StepCostOracle:
 
         if dep.ep > 1 and moe_layers > 0.0:
             k_top = float(min(m.num_experts, m.num_experts_per_tok))
-            a2a_vol = ((ep - 1.0) / ep) * (routed_tokens / ep) * k_top * h * self._res_bytes
+            a2a_vol = ((ep - 1.0) / ep) * (routed_tokens / ep) * k_top * h * self.activation_bytes
             a2a_bw_ms = a2a_vol / eff_comm_unidir_bytes_ms
             a2a_lat_ms = (hw.interconnect_latency_us * (1.0 + 0.20 * math.log2(ep))) / 1000.0
             # Dispatch + combine per MoE layer
@@ -541,7 +564,7 @@ class StepCostOracle:
             comm_bytes += moe_layers * 2.0 * a2a_vol
 
         if dep.pp > 1:
-            pp_msg_bytes = t_active * h * self._res_bytes
+            pp_msg_bytes = t_active * h * self.activation_bytes
             pp_bw_ms = pp_msg_bytes / eff_comm_unidir_bytes_ms
             pp_lat_ms = hw.interconnect_latency_us / 1000.0
             comm_ms += (pp - 1) * (pp_bw_ms + pp_lat_ms)
@@ -584,12 +607,33 @@ class StepCostOracle:
         kernels_per_dense = 11.0 + (2.0 if dep.tp > 1 else 0.0)
         kernels_per_moe = 14.0 + (2.0 if dep.tp > 1 else 0.0) + (2.0 if dep.ep > 1 else 0.0)
         total_kernels = dense_layers * kernels_per_dense + moe_layers * kernels_per_moe + 3.0
-        raw_launch_us = hw.launch_overhead_cudagraph_us if cuda_graph_hit else hw.launch_overhead_eager_us
+        raw_launch_us = (
+            hw.launch_overhead_cudagraph_us if cuda_graph_hit else hw.launch_overhead_eager_us
+        )
         overhead_ms = (total_kernels * raw_launch_us) / 1000.0
 
-        total_flops = gemm_flops + moe_flops + attn_flops + kv_cache_flops + norm_flops + rope_flops + other_flops
-        total_bytes = gemm_bytes + moe_bytes + attn_bytes + kv_cache_bytes + norm_bytes + rope_bytes + other_bytes + comm_bytes
-        kv_memory_gb = (self._layers_per_gpu() * total_context * kv_bytes_per_tok_layer) / float(1024**3)
+        total_flops = (
+            gemm_flops
+            + moe_flops
+            + attn_flops
+            + kv_cache_flops
+            + norm_flops
+            + rope_flops
+            + other_flops
+        )
+        total_bytes = (
+            gemm_bytes
+            + moe_bytes
+            + attn_bytes
+            + kv_cache_bytes
+            + norm_bytes
+            + rope_bytes
+            + other_bytes
+            + comm_bytes
+        )
+        kv_memory_gb = (self._layers_per_gpu() * total_context * kv_bytes_per_tok_layer) / float(
+            1024**3
+        )
         weight_memory_gb = self._weight_memory_gb()
 
         return {
@@ -614,6 +658,8 @@ class StepCostOracle:
 
     def predict_step_components(self, step: StepSpec) -> dict[str, Any]:
         """Return raw uncalibrated physics breakdown for a single inference step."""
+        if step.phase == "decode" and self.decode_oracle is not None:
+            return self.decode_oracle.predict_step_components(step)
         raw = self._compute_raw_components(step)
         return {
             "compute_ms": raw["compute_ms"],
@@ -633,24 +679,44 @@ class StepCostOracle:
         """Identify the layer geometry and deployment used for marginal measurements."""
         dep, model = self.deployment, self.model
         return dict(
-            sku=self.hardware.sku, hidden=model.hidden_size, intermediate=model.intermediate_size,
-            layers=model.num_hidden_layers, heads=model.num_attention_heads,
-            kv_heads=model.num_key_value_heads, experts=model.num_experts,
-            precision=dep.precision, quantization=dep.quantization, kv_dtype=dep.effective_kv_dtype(),
-            tp=dep.tp, pp=dep.pp, dp=dep.dp, ep=dep.ep, runtime=dep.runtime,
+            sku=self.hardware.sku,
+            hidden=model.hidden_size,
+            intermediate=model.intermediate_size,
+            layers=model.num_hidden_layers,
+            heads=model.num_attention_heads,
+            kv_heads=model.num_key_value_heads,
+            experts=model.num_experts,
+            precision=dep.precision,
+            quantization=dep.quantization,
+            kv_dtype=dep.effective_kv_dtype(),
+            tp=dep.tp,
+            pp=dep.pp,
+            dp=dep.dp,
+            ep=dep.ep,
+            runtime=dep.runtime,
         )
 
     def _measured_edits(
-        self, step: StepSpec, raw: dict[str, Any], overlay: OpDeltaOverlay,
+        self,
+        step: StepSpec,
+        raw: dict[str, Any],
+        overlay: OpDeltaOverlay,
     ) -> dict[str, float] | None:
         """Interpolate measured net milliseconds per edit across active token counts."""
         cal = self.calibration
-        if not cal.incremental_costs_us or step.phase == "mix" or step.prefix or step.prefill_tokens:
+        if (
+            not cal.incremental_costs_us
+            or step.phase == "mix"
+            or step.prefix
+            or step.prefill_tokens
+        ):
             return None
         if cal.incremental_target != self.incremental_target():
             return None
-        mode = "prefill" if step.phase == "prefill" else (
-            "graph_decode" if raw["cuda_graph_hit"] else "eager_decode"
+        mode = (
+            "prefill"
+            if step.phase == "prefill"
+            else ("graph_decode" if raw["cuda_graph_hit"] else "eager_decode")
         )
         rows = cal.incremental_costs_us.get(mode)
         edits = overlay.measured_edits()
@@ -666,17 +732,20 @@ class StepCostOracle:
             return None
         distance = right["tokens"] - left["tokens"]
         fraction = (tokens - left["tokens"]) / distance if distance else 0.0
-        scale = self.model.num_hidden_layers / 1000.0
         return {
-            key: count * scale * (left[key] + fraction * (right[key] - left[key]))
+            key: count
+            * edit_scale(key, self.model.num_hidden_layers)
+            * (left[key] + fraction * (right[key] - left[key]))
             for key, count in edits.items()
         }
 
     def predict_step(self, step: StepSpec, *, overlay: OpDeltaOverlay | None = None) -> StepCostRow:
-        """Predict calibrated step latency row, optionally applying a code-mutation OpDeltaOverlay."""
+        """Predict step latency with optional operation deltas."""
         return self._predict_step(step, overlay, "delta")
 
-    def _predict_step(self, step: StepSpec, overlay: OpDeltaOverlay | None, side: str) -> StepCostRow:
+    def _predict_step(
+        self, step: StepSpec, overlay: OpDeltaOverlay | None, side: str
+    ) -> StepCostRow:
         raw = self._compute_raw_components(step)
         cal = self.calibration
         hw = self.hardware
@@ -706,7 +775,9 @@ class StepCostOracle:
             # Host dispatch can overlap GPU execution. Attribute only its uncovered
             # portion to the baseline, retaining explicit mutation costs below.
             device_ms = cal_compute_ms + cal_memory_ms + cal_comm_ms
-            cal_overhead_ms = max(cal_overhead_ms, cal.eager_baseline_floor_ms - alpha_ms - device_ms)
+            cal_overhead_ms = max(
+                cal_overhead_ms, cal.eager_baseline_floor_ms - alpha_ms - device_ms
+            )
         total_flops = raw["total_flops"]
         total_bytes = raw["total_bytes"]
 
@@ -726,9 +797,13 @@ class StepCostOracle:
             elements = sum(
                 (abs(counts[k]) if side != "delta" else counts[k])
                 * (self.model.intermediate_size if k == "split_silu" else self.model.hidden_size)
-                for k in measured if k in ("clone", "copy_into", "split_silu", "split_norm")
+                for k in measured
+                if k in ("clone", "copy_into", "split_silu", "split_norm")
             )
-            total_bytes = max(0.0, total_bytes + 2 * raw["active_tokens"] * elements * self._res_bytes * layers)
+            total_bytes = max(
+                0.0,
+                total_bytes + 2 * raw["active_tokens"] * elements * self.activation_bytes * layers,
+            )
             cal_overhead_ms = max(0.0, cal_overhead_ms + sum(measured.values()))
             overlay = None
         elif side == "parent":
@@ -793,7 +868,7 @@ class StepCostOracle:
                     cal_compute_ms = new_c
                     cal_memory_ms = new_m
 
-            # 2. Byte-traffic delta per layer (e.g. fusion saving HBM R/W or extra .contiguous() copy)
+            # Byte traffic from fusion or additional copies.
             layer_bytes, layer_flops = overlay.layer_cost(raw["active_tokens"])
             if layer_bytes != 0.0:
                 delta_total_bytes = layer_bytes * layers
@@ -801,9 +876,7 @@ class StepCostOracle:
                 cal_memory_ms = max(0.0, cal_memory_ms + delta_mem_ms)
                 total_bytes = max(0.0, total_bytes + delta_total_bytes)
                 target_fam = (
-                    overlay.hotspot_family
-                    if overlay.hotspot_family in OP_FAMILIES
-                    else "other"
+                    overlay.hotspot_family if overlay.hotspot_family in OP_FAMILIES else "other"
                 )
                 cal_ops[target_fam] = max(0.0, cal_ops[target_fam] + delta_mem_ms)
 
@@ -814,9 +887,7 @@ class StepCostOracle:
                 cal_compute_ms = max(0.0, cal_compute_ms + delta_comp_ms)
                 total_flops = max(0.0, total_flops + delta_total_flops)
                 target_fam = (
-                    overlay.hotspot_family
-                    if overlay.hotspot_family in OP_FAMILIES
-                    else "other"
+                    overlay.hotspot_family if overlay.hotspot_family in OP_FAMILIES else "other"
                 )
                 cal_ops[target_fam] = max(0.0, cal_ops[target_fam] + delta_comp_ms)
 
@@ -827,11 +898,12 @@ class StepCostOracle:
                 ) / 1000.0
                 cal_overhead_ms = max(0.0, cal_overhead_ms + delta_launch_ms)
 
-            # 5. Host sync penalty per step (.item() / .cpu() / torch.cuda.synchronize())
+            # A graph diff describes one decoder block. Explicit step overrides already sum it.
             if overlay.delta_host_syncs_per_step != 0:
-                delta_sync_ms = (
-                    float(overlay.delta_host_syncs_per_step) * hw.host_sync_penalty_us
-                ) / 1000.0
+                syncs = overlay.delta_host_syncs_per_step
+                if overlay.source == "graph_diff":
+                    syncs *= layers
+                delta_sync_ms = syncs * hw.host_sync_penalty_us / 1000.0
                 cal_overhead_ms = max(0.0, cal_overhead_ms + delta_sync_ms)
 
             # 6. Graph break penalty per step (new dynamo/CUDA graph break)
@@ -892,16 +964,33 @@ class StepCostOracle:
         return [self.predict_step(step, overlay=overlay) for step in steps]
 
 
-def capacity_failure(parent: StepCostOracle, candidate: StepCostOracle, noise: float) -> S1Report | None:
+def capacity_failure(
+    parent: StepCostOracle, candidate: StepCostOracle, noise: float
+) -> S1Report | None:
     """Check physical feasibility before assigning latency to a deployment pair."""
-    blocks = {"parent_kv_blocks": parent.kv_capacity_blocks(),
-              "candidate_kv_blocks": candidate.kv_capacity_blocks()}
+    if parent.hardware.sku == "generic" or candidate.hardware.sku == "generic":
+        return None
+    blocks = {
+        "parent_kv_blocks": parent.kv_capacity_blocks(),
+        "candidate_kv_blocks": candidate.kv_capacity_blocks(),
+    }
     if blocks["parent_kv_blocks"] <= 0:
-        return S1Report(status="inconclusive", reason="parent_vram_oom", noise=noise,
-                        calibration_status=parent.calibration.status, details=blocks)
+        return S1Report(
+            status="inconclusive",
+            reason="parent_vram_oom",
+            noise=noise,
+            calibration_status=parent.calibration.status,
+            details=blocks,
+        )
     if blocks["candidate_kv_blocks"] <= 0:
-        return S1Report(advice="regression", tier="tier_a_cliff", reason="vram_oom_cliff",
-                        noise=noise, calibration_status=parent.calibration.status, details=blocks)
+        return S1Report(
+            advice="regression",
+            tier="tier_a_cliff",
+            reason="vram_oom_cliff",
+            noise=noise,
+            calibration_status=parent.calibration.status,
+            details=blocks,
+        )
     return None
 
 
@@ -935,7 +1024,9 @@ def compare_deployments(
     if failure is not None:
         return failure
 
-    return compare_oracle_steps(parent_oracle, cand_oracle, steps, weights=weights, overlay=overlay, noise=noise)
+    return compare_oracle_steps(
+        parent_oracle, cand_oracle, steps, weights=weights, overlay=overlay, noise=noise
+    )
 
 
 def compare_oracle_steps(
@@ -946,6 +1037,7 @@ def compare_oracle_steps(
     weights: Sequence[float] | None,
     overlay: OpDeltaOverlay | None,
     noise: float,
+    decode_pair=None,
 ) -> S1Report:
     """Compare two capacity-checked oracles on the same weighted workload."""
     parent = parent_oracle.deployment
@@ -956,30 +1048,42 @@ def compare_oracle_steps(
 
     if weights is not None:
         if len(weights) != len(steps):
-            raise ValueError(f"weights length ({len(weights)}) must match steps length ({len(steps)})")
+            raise ValueError(
+                f"weights length ({len(weights)}) must match steps length ({len(steps)})"
+            )
         if any(not math.isfinite(w) or w < 0.0 for w in weights) or sum(weights) <= 0.0:
             raise ValueError("weights must be finite non-negative numbers with positive sum")
         step_weights = [float(w) for w in weights]
     else:
         step_weights = [1.0] * len(steps)
 
-    if overlay and parent == candidate and parent_oracle.calibration.incremental_costs_us:
-        parent_rows = [parent_oracle._predict_step(s, overlay, "parent") for s in steps]
-        cand_rows = [cand_oracle._predict_step(s, overlay, "candidate") for s in steps]
-    else:
-        parent_rows = parent_oracle.predict_table(steps)
-        cand_rows = cand_oracle.predict_table(steps, overlay=overlay)
+    parent_rows, cand_rows = [], []
+    for step in steps:
+        before, after = (
+            decode_pair if decode_pair and step.phase == "decode" else (parent_oracle, cand_oracle)
+        )
+        if (
+            overlay
+            and before.deployment == after.deployment
+            and before.calibration.incremental_costs_us
+        ):
+            parent_rows.append(before._predict_step(step, overlay, "parent"))
+            cand_rows.append(after._predict_step(step, overlay, "candidate"))
+        else:
+            parent_rows.append(before.predict_step(step))
+            cand_rows.append(after.predict_step(step, overlay=overlay))
 
-    parent_kv_blocks = parent_oracle.kv_capacity_blocks()
-    cand_kv_blocks = cand_oracle.kv_capacity_blocks()
+    parent_kv_blocks = None if parent.sku == "generic" else parent_oracle.kv_capacity_blocks()
+    cand_kv_blocks = None if candidate.sku == "generic" else cand_oracle.kv_capacity_blocks()
 
-    parent_ms = sum(w * r.ms for w, r in zip(step_weights, parent_rows))
-    cand_ms = sum(w * r.ms for w, r in zip(step_weights, cand_rows))
+    # RLS exposures express one step. Keep both latency scales invariant to replication.
+    total_weight = sum(step_weights)
+    parent_ms = sum(w * r.ms for w, r in zip(step_weights, parent_rows)) / total_weight
+    cand_ms = sum(w * r.ms for w, r in zip(step_weights, cand_rows)) / total_weight
     rel_change = (cand_ms - parent_ms) / parent_ms if parent_ms > 0.0 else None
 
     per_step_rel = [
-        (c.ms - p.ms) / p.ms if p.ms > 0.0 else 0.0
-        for p, c in zip(parent_rows, cand_rows)
+        (c.ms - p.ms) / p.ms if p.ms > 0.0 else 0.0 for p, c in zip(parent_rows, cand_rows)
     ]
 
     cal = parent_oracle.calibration
@@ -991,7 +1095,9 @@ def compare_oracle_steps(
         uncertainty = 0.15
 
     # Determine mutation track
-    has_config_diff = parent != candidate
+    has_config_diff = parent != candidate or (
+        decode_pair and decode_pair[0].deployment != decode_pair[1].deployment
+    )
     has_overlay = overlay is not None and overlay.source != "none"
     if has_config_diff and has_overlay:
         track = "hybrid"

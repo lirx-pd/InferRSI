@@ -10,57 +10,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ...artifact_sandbox import read_regular
 from .contracts import HardwareSpec, ModelSpec
-
-# Architecture-specific SM occupancy hardware limits
-_SM80_LIMITS: dict[str, int] = {
-    "max_threads_per_sm": 2048,
-    "max_warps_per_sm": 64,
-    "max_blocks_per_sm": 32,
-    "max_regs_per_sm": 65536,
-    "max_regs_per_thread": 255,
-    "reg_alloc_unit": 256,
-    "max_smem_per_sm_bytes": 164 * 1024,  # 167936
-    "max_smem_per_block_bytes": 164 * 1024,
-    "warp_schedulers_per_sm": 4,
-}
-
-_SM89_LIMITS: dict[str, int] = {
-    "max_threads_per_sm": 1536,
-    "max_warps_per_sm": 48,
-    "max_blocks_per_sm": 24,
-    "max_regs_per_sm": 65536,
-    "max_regs_per_thread": 255,
-    "reg_alloc_unit": 256,
-    "max_smem_per_sm_bytes": 100 * 1024,  # 102400
-    "max_smem_per_block_bytes": 100 * 1024,
-    "warp_schedulers_per_sm": 4,
-}
-
-_SM90_LIMITS: dict[str, int] = {
-    "max_threads_per_sm": 2048,
-    "max_warps_per_sm": 64,
-    "max_blocks_per_sm": 32,
-    "max_regs_per_sm": 65536,
-    "max_regs_per_thread": 255,
-    "reg_alloc_unit": 256,
-    "max_smem_per_sm_bytes": 228 * 1024,  # 233472
-    "max_smem_per_block_bytes": 228 * 1024,
-    "warp_schedulers_per_sm": 4,
-}
-
-_SM100_LIMITS: dict[str, int] = {
-    "max_threads_per_sm": 2048,
-    "max_warps_per_sm": 64,
-    "max_blocks_per_sm": 32,
-    "max_regs_per_sm": 65536,
-    "max_regs_per_thread": 255,
-    "reg_alloc_unit": 256,
-    "max_smem_per_sm_bytes": 233 * 1024,  # 238592
-    "max_smem_per_block_bytes": 233 * 1024,
-    "warp_schedulers_per_sm": 4,
-}
-
 
 HARDWARE_SPECS: dict[str, HardwareSpec] = {
     "L4": HardwareSpec(
@@ -81,7 +32,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.62,
         default_memory_eff=0.72,
         default_comm_eff=0.65,
-        **_SM89_LIMITS,
     ),
     "L20": HardwareSpec(
         sku="L20",
@@ -101,7 +51,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.65,
         default_memory_eff=0.74,
         default_comm_eff=0.65,
-        **_SM89_LIMITS,
     ),
     "L20X": HardwareSpec(
         sku="L20X",
@@ -121,7 +70,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.65,
         default_memory_eff=0.74,
         default_comm_eff=0.65,
-        **_SM89_LIMITS,
     ),
     "L40S": HardwareSpec(
         sku="L40S",
@@ -141,7 +89,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.65,
         default_memory_eff=0.74,
         default_comm_eff=0.65,
-        **_SM89_LIMITS,
     ),
     "RTX_4090": HardwareSpec(
         sku="RTX_4090",
@@ -161,7 +108,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.64,
         default_memory_eff=0.75,
         default_comm_eff=0.62,
-        **_SM89_LIMITS,
     ),
     "RTX_4060": HardwareSpec(
         sku="RTX_4060",
@@ -181,7 +127,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.62,
         default_memory_eff=0.72,
         default_comm_eff=0.62,
-        **_SM89_LIMITS,
     ),
     "RTX_4060_Laptop": HardwareSpec(
         sku="RTX_4060_Laptop",
@@ -201,7 +146,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.60,
         default_memory_eff=0.72,
         default_comm_eff=0.62,
-        **_SM89_LIMITS,
     ),
     "A100_40G": HardwareSpec(
         sku="A100_40G",
@@ -221,7 +165,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.65,
         default_memory_eff=0.74,
         default_comm_eff=0.72,
-        **_SM80_LIMITS,
     ),
     "A100_80G": HardwareSpec(
         sku="A100_80G",
@@ -241,7 +184,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.65,
         default_memory_eff=0.75,
         default_comm_eff=0.72,
-        **_SM80_LIMITS,
     ),
     "H100_SXM": HardwareSpec(
         sku="H100_SXM",
@@ -261,7 +203,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.68,
         default_memory_eff=0.76,
         default_comm_eff=0.75,
-        **_SM90_LIMITS,
     ),
     "H100_PCIE": HardwareSpec(
         sku="H100_PCIE",
@@ -281,7 +222,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.66,
         default_memory_eff=0.74,
         default_comm_eff=0.68,
-        **_SM90_LIMITS,
     ),
     "H200_SXM": HardwareSpec(
         sku="H200_SXM",
@@ -301,7 +241,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.68,
         default_memory_eff=0.77,
         default_comm_eff=0.75,
-        **_SM90_LIMITS,
     ),
     "H20": HardwareSpec(
         sku="H20",
@@ -321,7 +260,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.70,
         default_memory_eff=0.78,
         default_comm_eff=0.75,
-        **_SM90_LIMITS,
     ),
     "H800_SXM": HardwareSpec(
         sku="H800_SXM",
@@ -341,7 +279,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.68,
         default_memory_eff=0.76,
         default_comm_eff=0.72,
-        **_SM90_LIMITS,
     ),
     "B200_SXM": HardwareSpec(
         sku="B200_SXM",
@@ -361,7 +298,6 @@ HARDWARE_SPECS: dict[str, HardwareSpec] = {
         default_compute_eff=0.68,
         default_memory_eff=0.78,
         default_comm_eff=0.76,
-        **_SM100_LIMITS,
     ),
 }
 
@@ -456,32 +392,45 @@ def get_hardware_spec(sku: str, custom_path: Path | None = None) -> HardwareSpec
         p = Path(custom_path)
         if not p.is_file():
             raise FileNotFoundError(f"Custom hardware spec file not found: {p}")
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw = json.loads(read_regular(p, 1 << 20))
         if not isinstance(raw, dict):
             raise ValueError(f"Custom hardware spec JSON must be an object: {p}")
         # Single HardwareSpec JSON object
         if "num_sms" in raw and "hbm_bw_gb_s" in raw:
             spec = HardwareSpec.from_dict(raw)
-            if not norm or _normalize_sku_key(spec.sku) == norm or sku == spec.sku:
-                return spec
-            # Even if sku string differs slightly when user explicitly passes a single-spec file,
-            # return the custom spec directly.
+            if _normalize_sku_key(spec.sku) != norm:
+                raise ValueError("Custom hardware SKU mismatch")
             return spec
         # Dictionary mapping SKU names -> HardwareSpec objects
         for k, v in raw.items():
-            if isinstance(v, dict) and (_normalize_sku_key(str(k)) == norm or str(k).casefold() == sku.casefold()):
+            if isinstance(v, dict) and (
+                _normalize_sku_key(str(k)) == norm or str(k).casefold() == sku.casefold()
+            ):
                 entry = dict(v)
                 entry.setdefault("sku", str(k))
                 return HardwareSpec.from_dict(entry)
 
+        raise ValueError("Missing SKU in custom hardware file")
+
+    if norm == "GENERIC":
+        # Nominal rates for relative estimates only. No VRAM/capacity claims.
+        from dataclasses import fields
+        from statistics import median
+
+        rates = {
+            field.name: median(getattr(hw, field.name) for hw in HARDWARE_SPECS.values())
+            for field in fields(HardwareSpec)
+            if field.name != "sku"
+        }
+        return HardwareSpec(sku="generic", **rates)
     canonical = _HARDWARE_ALIASES.get(norm, norm)
     if canonical in HARDWARE_SPECS:
         return HARDWARE_SPECS[canonical]
 
     # Fallback: try stripping trailing PCIe/SXM/memory tokens
-    for alias, target in _HARDWARE_ALIASES.items():
+    for alias in sorted(_HARDWARE_ALIASES, key=len, reverse=True):
         if norm.startswith(alias + "_"):
-            return HARDWARE_SPECS[target]
+            return HARDWARE_SPECS[_HARDWARE_ALIASES[alias]]
 
     raise ValueError(
         f"Unknown hardware SKU: {sku!r} (normalized: {norm!r}). "
@@ -490,6 +439,17 @@ def get_hardware_spec(sku: str, custom_path: Path | None = None) -> HardwareSpec
 
 
 MODEL_PRESETS: dict[str, ModelSpec] = {
+    # https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/blob/main/config.json
+    "qwen2.5-1.5b": ModelSpec(
+        name="qwen2.5-1.5b",
+        num_hidden_layers=28,
+        hidden_size=1536,
+        intermediate_size=8960,
+        num_attention_heads=12,
+        num_key_value_heads=2,
+        head_dim=128,
+        vocab_size=151936,
+    ),
     "qwen3-8b": ModelSpec(
         name="qwen3-8b",
         num_hidden_layers=36,
@@ -645,7 +605,9 @@ _STRIP_SUFFIXES: tuple[str, ...] = (
     "-hf",
 )
 
-_NON_GATED_MODEL_TYPES = frozenset({"gpt2", "gptj", "gpt_neox", "opt", "bloom", "falcon", "bert", "roberta"})
+_NON_GATED_MODEL_TYPES = frozenset(
+    {"gpt2", "gptj", "gpt_neox", "opt", "bloom", "falcon", "bert", "roberta"}
+)
 
 
 def _normalize_model_name(name: str) -> str:
@@ -678,7 +640,12 @@ def _normalize_model_name(name: str) -> str:
 def _parse_hf_config_dict(cfg: dict[str, Any], fallback_name: str) -> ModelSpec:
     # Support multimodal configs that nest transformer dimensions under text_config / llm_config.
     text_cfg = cfg.get("text_config") or cfg.get("llm_config")
-    src = text_cfg if isinstance(text_cfg, dict) and ("hidden_size" in text_cfg or "num_hidden_layers" in text_cfg) else cfg
+    src = (
+        text_cfg
+        if isinstance(text_cfg, dict)
+        and ("hidden_size" in text_cfg or "num_hidden_layers" in text_cfg)
+        else cfg
+    )
 
     num_layers = src.get("num_hidden_layers") or src.get("n_layer") or src.get("num_layers")
     hidden_size = src.get("hidden_size") or src.get("n_embd") or src.get("d_model")
@@ -694,7 +661,12 @@ def _parse_hf_config_dict(cfg: dict[str, Any], fallback_name: str) -> ModelSpec:
     num_heads_i = int(num_heads)
     num_kv_heads_i = int(src.get("num_key_value_heads") or src.get("n_kv_head") or num_heads_i)
     head_dim_i = int(src.get("head_dim") or (hidden_size_i // num_heads_i))
-    intermediate_i = int(src.get("intermediate_size") or src.get("n_inner") or src.get("ffn_hidden_size") or (4 * hidden_size_i))
+    intermediate_i = int(
+        src.get("intermediate_size")
+        or src.get("n_inner")
+        or src.get("ffn_hidden_size")
+        or (4 * hidden_size_i)
+    )
     vocab_size_i = int(src.get("vocab_size") or cfg.get("vocab_size") or 152064)
     max_pos_i = int(src.get("max_position_embeddings") or src.get("n_positions") or 32768)
 
@@ -706,10 +678,7 @@ def _parse_hf_config_dict(cfg: dict[str, Any], fallback_name: str) -> ModelSpec:
 
     # MoE extraction across Qwen/Mixtral/DeepSeek/Llama4 HF conventions
     num_experts_raw = (
-        src.get("num_local_experts")
-        or src.get("num_experts")
-        or src.get("n_routed_experts")
-        or 1
+        src.get("num_local_experts") or src.get("num_experts") or src.get("n_routed_experts") or 1
     )
     num_experts_i = int(num_experts_raw)
     if num_experts_i > 1:
@@ -738,7 +707,9 @@ def _parse_hf_config_dict(cfg: dict[str, Any], fallback_name: str) -> ModelSpec:
     v_head_dim_i = int(src.get("v_head_dim") or 0)
     is_mla = bool(src.get("is_mla", False)) or kv_lora_rank_i > 0
 
-    name = str(cfg.get("name") or cfg.get("_name_or_path") or fallback_name).strip() or fallback_name
+    name = (
+        str(cfg.get("name") or cfg.get("_name_or_path") or fallback_name).strip() or fallback_name
+    )
     if "/" in name or "\\" in name:
         parts = [p for p in re.split(r"[/\\]+", name) if p]
         if parts:
@@ -780,28 +751,18 @@ def _resolve_config_json_path(candidate: Path) -> Path | None:
 
 def get_model_spec(model_or_path: str | Path, hf_config_path: Path | None = None) -> ModelSpec:
     """Resolve a model name, directory, or HuggingFace config.json into a ModelSpec."""
+    # A model ID is a label, never an implicit host path.
+    if isinstance(model_or_path, Path) and hf_config_path is None:
+        hf_config_path = model_or_path
     if hf_config_path is not None:
         resolved = _resolve_config_json_path(Path(hf_config_path))
         if resolved is None:
             raise FileNotFoundError(f"HuggingFace config.json not found at: {hf_config_path}")
-        cfg = json.loads(resolved.read_text(encoding="utf-8"))
+        cfg = json.loads(read_regular(resolved, 1 << 20))
         if not isinstance(cfg, dict):
             raise ValueError(f"Expected JSON object in {resolved}")
         fallback = Path(model_or_path).name if str(model_or_path).strip() else resolved.parent.name
         return _parse_hf_config_dict(cfg, fallback_name=fallback)
-
-    # Check if model_or_path itself points to a local config.json file or model directory
-    p = Path(model_or_path)
-    resolved = _resolve_config_json_path(p)
-    if resolved is not None:
-        cfg = json.loads(resolved.read_text(encoding="utf-8"))
-        if not isinstance(cfg, dict):
-            raise ValueError(f"Expected JSON object in {resolved}")
-        fallback = p.parent.name if p.is_file() else p.name
-        return _parse_hf_config_dict(cfg, fallback_name=fallback)
-
-    if isinstance(model_or_path, Path) and p.suffix == ".json" and not p.exists():
-        raise FileNotFoundError(f"Model config file not found: {p}")
 
     model_str = str(model_or_path)
     if not model_str.strip():
@@ -815,32 +776,3 @@ def get_model_spec(model_or_path: str | Path, hf_config_path: Path | None = None
         f"Unknown model {model_or_path!r} (normalized: {norm!r}) and no local config.json found. "
         f"Known presets: {', '.join(sorted(MODEL_PRESETS))}"
     )
-
-
-def load_hf_quant_config(path: Path) -> dict[str, Any]:
-    """Load optional hf_quant_config.json or quantization_config from HuggingFace config.json."""
-    p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"Quantization config path not found: {p}")
-
-    if p.is_dir():
-        for filename in ("hf_quant_config.json", "quantize_config.json", "quant_config.json"):
-            candidate = p / filename
-            if candidate.is_file():
-                data = json.loads(candidate.read_text(encoding="utf-8"))
-                return dict(data) if isinstance(data, dict) else {}
-        cfg_file = p / "config.json"
-        if cfg_file.is_file():
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-            if isinstance(cfg, dict):
-                qcfg = cfg.get("quantization_config")
-                if isinstance(qcfg, dict):
-                    return dict(qcfg)
-        return {}
-
-    data = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        return {}
-    if isinstance(data.get("quantization_config"), dict):
-        return dict(data["quantization_config"])
-    return dict(data)
