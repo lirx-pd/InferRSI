@@ -238,6 +238,73 @@ def validate_mindie(settings):
         raise ValueError("Incomplete MindIE screening settings") from exc
 
 
+def validate_gpu_screening(settings):
+    """Check explicit or partial GPU S1 screening settings before any device use."""
+    from . import _gpu_s1
+    from .gpu_s1 import worker as gpu_worker
+    from .gpu_s1.contracts import StepSpec
+
+    raw = settings["gpu_screening"]
+    if not isinstance(raw, dict):
+        raise ValueError("gpu_screening must be an object")
+    if "enabled" in raw and type(raw["enabled"]) is not bool:
+        raise ValueError("gpu_screening.enabled must be a bool")
+    if raw.get("enabled") is False:
+        return
+
+    # Support both lightweight override dicts (no manual prepare.py needed) and full prepared dicts.
+    policy = _gpu_s1.resolve_policy(settings)
+    if policy is None:
+        raise ValueError("Invalid or incompatible GPU screening deployment")
+    conditions = settings["conditions"]
+    try:
+        identity = policy["identity"]
+        if (identity["conditions"] != conditions or not identity["version"]
+                or identity["protocol_id"] != settings["protocol_id"]
+                or not isinstance(identity["model"], str)
+                or not isinstance(identity["sku"], str) or not identity["sku"].strip()
+                or identity["sku"].strip().casefold().startswith("ascend")
+                or type(identity["tp"]) is not int or identity["tp"] < 1
+                or type(policy["reuse"]) is not int or policy["reuse"] < 1
+                or not service_io.finite_number(policy["noise"]) or policy["noise"] < 0
+                or not service_io.finite_number(policy["preparation_seconds"])
+                or policy["preparation_seconds"] < 0
+                or not isinstance(policy["history"], dict)
+                or any(mode not in ("cold", "warm") or not isinstance(samples, list)
+                       or not all(map(service_io.positive_number, samples))
+                       for mode, samples in policy["history"].items())
+                or type(policy.get("calibrate_on_baseline", True)) is not bool
+                or type(policy.get("skip_hot_switch", False)) is not bool
+                or not isinstance(policy["table"], list)
+                or not (policy["table"] or policy.get("steps") or policy.get("deferred")
+                        or policy.get("unavailable") or policy.get("window"))):
+            raise ValueError("Invalid GPU screening deployment or cost table")
+        gpu_worker.parse_deployment(identity)
+        for row in policy["table"]:
+            if not service_io.positive_number(row["ms"]):
+                raise ValueError("Invalid GPU step cost table row")
+            StepSpec.from_dict(row)
+        for step in policy.get("steps", ()):
+            StepSpec.from_dict(step)
+        if deferred := policy.get("deferred"):
+            if (not Path(deferred["python"]).is_absolute() or not deferred["steps"]
+                    or not service_io.finite_number(deferred["estimate_seconds"])
+                    or deferred["estimate_seconds"] < 0):
+                raise ValueError("Invalid deferred GPU S1 preparation")
+            for step in deferred["steps"]:
+                StepSpec.from_dict(step)
+        if adaptive := policy.get("adaptive"):
+            if not isinstance(adaptive, dict):
+                raise ValueError("Invalid adaptive GPU S1 configuration")
+            for key, lo, hi in (("aci_alpha", 0.0, 0.5), ("aci_step", 0.0, 0.5),
+                                ("lcb_z", 0.0, 5.0), ("audit_rate", 0.0, 0.25)):
+                if key in adaptive and (not service_io.finite_number(adaptive[key])
+                                        or not lo <= adaptive[key] <= hi):
+                    raise ValueError(f"Out-of-range adaptive parameter: {key}")
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("Incomplete GPU screening settings") from exc
+
+
 def validate_service_settings(
     settings, *, new_campaign=False, staged=False, require_reference_guard=False,
 ):
@@ -283,6 +350,8 @@ def validate_service_settings(
     sampling = settings.get("sampling", {})
     if "mindie_screening" in settings:
         validate_mindie(settings)
+    if "gpu_screening" in settings:
+        validate_gpu_screening(settings)
     if not service_io.positive_number(sampling.get("stage_timeout_seconds")):
         raise ValueError("Positive stage timeout required")
     if "profile_timeout_seconds" in sampling and not service_io.positive_number(

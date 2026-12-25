@@ -15,16 +15,69 @@ def operator_verifier(plan):
     return None
 
 
+class _CompositeAdvisory:
+    """Fan out advisory hooks when both MindIE and GPU S1 screening are active."""
+
+    def __init__(self, items):
+        self._items = list(items)
+
+    @property
+    def service(self):
+        return self._items[0].service
+
+    @service.setter
+    def service(self, value):
+        for item in self._items:
+            item.service = value
+
+    @property
+    def ready(self):
+        return self._items[0].ready
+
+    @ready.setter
+    def ready(self, value):
+        for item in self._items:
+            item.ready = value
+
+    @property
+    def cleaned(self):
+        return self._items[0].cleaned
+
+    @cleaned.setter
+    def cleaned(self, value):
+        for item in self._items:
+            item.cleaned = value
+
+    def prechecked(self, passed, leased, deadline, environment, cancellation, record):
+        for item in self._items:
+            item.prechecked(passed, leased, deadline, environment, cancellation, record)
+
+    def finish(self, record, deadline):
+        for item in self._items:
+            item.finish(record, deadline)
+
+
 def execute_attempt(root, directory, plan, pending, deadline, **options):
     """Bind device ownership and optional screening outside the generic CPU executor."""
     if "cold_device_lease" in plan["evaluation_settings"]:
         options["device_lease"] = DeviceLease(resolve_box_lease_dir())
+    advisories = []
+    settings = plan["evaluation_settings"]
     if (plan.get("candidate_pre_check") == "multistage"
-            and "mindie_screening" in plan["evaluation_settings"]
+            and "mindie_screening" in settings
             and pending["kind"] in ("round", "baseline")):
         from ..executor.serving import _mindie
 
-        options["advisory"] = _mindie.Attempt(root, plan, pending, options.get("managed_search"))
+        advisories.append(_mindie.Attempt(root, plan, pending, options.get("managed_search")))
+    if pending["kind"] in ("round", "baseline"):
+        from ..executor.serving import _gpu_s1
+
+        if _gpu_s1.is_active(settings, plan=plan):
+            advisories.append(_gpu_s1.Attempt(root, plan, pending, options.get("managed_search")))
+    if len(advisories) == 1:
+        options["advisory"] = advisories[0]
+    elif len(advisories) > 1:
+        options["advisory"] = _CompositeAdvisory(advisories)
     return executor.execute_service_attempt(root, directory, plan, pending, deadline, **options)
 
 
