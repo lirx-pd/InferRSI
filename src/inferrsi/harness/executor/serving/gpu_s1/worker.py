@@ -194,6 +194,7 @@ def predict_job(case):
     start = time.process_time()
     identity = case["identity"]
     hw = Path(case["custom_hw_path"]) if case.get("custom_hw_path") else None
+    cache = Path(case["physics_cache_path"]) if case.get("physics_cache_path") else None
     rows = []
     for raw in case["steps"]:
         step = StepSpec.from_dict(raw)
@@ -203,6 +204,7 @@ def predict_job(case):
             calibration=CalibrationProfile.from_dict(case.get("calibration") or {}),
             custom_hw_path=hw,
             hf_config_path=Path(case["hf_config_path"]) if case.get("hf_config_path") else None,
+            cache_path=cache,
         )
         if dep.sku != "generic" and oracle.kv_capacity_blocks() <= 0:
             raise ValueError("vram_oom_cliff")

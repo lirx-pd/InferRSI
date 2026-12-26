@@ -572,3 +572,94 @@ class Decoder:
         diff_graph_sources(source, candidate.replace("return x", "return x.item()")).tier
         == "tier_a_cliff"
     )
+
+
+def test_genz_upstream_models_chunked_and_moe_decomposition():
+    from inferrsi.harness.executor.serving.gpu_s1 import (
+        DeploymentSpec,
+        StepCostOracle,
+        StepSpec,
+        backend_available,
+        get_model_spec,
+    )
+
+    assert backend_available("genz") is True
+    # Resolved directly from upstream GenZ MODEL_DICT (not hardcoded in InferRSI)
+    llama70 = get_model_spec("meta-llama/Llama-3.1-70B")
+    assert llama70.num_hidden_layers == 80 and llama70.hidden_size == 8192
+
+    # Dense + mixed chunked prefill & heterogeneous decode
+    dep_dense = DeploymentSpec(model="Qwen/Qwen2.5-7B", sku="H100_SXM", tp=1, precision="bf16")
+    oracle_dense = StepCostOracle(dep_dense)
+    assert oracle_dense.backend.name == "genz"
+    mix_step = StepSpec(
+        phase="mix",
+        prefill_tokens=(256,),
+        prefill_prefixes=(128,),
+        decode_contexts=(512, 1024),
+    )
+    row = oracle_dense.predict_step(mix_step)
+    assert row.ms > 0.0 and row.compute_ms > 0.0 and row.memory_ms > 0.0
+    assert row.op_breakdown_ms["gemm"] > 0.0 and row.op_breakdown_ms["attention"] > 0.0
+
+    # MoE with TP + EP communication from GenZ
+    dep_moe = DeploymentSpec(
+        model="Qwen/Qwen1.5-MoE-A2.7B", sku="H100_SXM", tp=2, ep=2, precision="bf16"
+    )
+    oracle_moe = StepCostOracle(dep_moe)
+    moe_row = oracle_moe.predict_step(StepSpec("decode", (512, 512)))
+    assert moe_row.ms > 0.0 and moe_row.comm_ms > 0.0 and moe_row.op_breakdown_ms["moe"] > 0.0
+
+
+def test_pluggable_backend_and_missing_extra_raises():
+    import importlib.util
+
+    from inferrsi.harness.executor.serving.gpu_s1 import (
+        OP_FAMILIES,
+        BackendUnavailableError,
+        DeploymentSpec,
+        StepCostOracle,
+        StepSpec,
+        backend_available,
+    )
+
+    class StubBackend:
+        name = "stub"
+
+        def predict_raw_step(self, step):
+            return {
+                "compute_ms": 2.0,
+                "memory_ms": 1.0,
+                "comm_ms": 0.0,
+                "overhead_ms": 0.1,
+                "total_flops": 1e9,
+                "total_bytes": 1e6,
+                "kv_memory_gb": 0.01,
+                "weight_memory_gb": 1.0,
+                "op_breakdown_ms": {f: (2.0 if f == "gemm" else 0.0) for f in OP_FAMILIES},
+                "op_compute_ms": {f: (2.0 if f == "gemm" else 0.0) for f in OP_FAMILIES},
+                "op_memory_ms": {f: (1.0 if f == "attention" else 0.0) for f in OP_FAMILIES},
+                "cuda_graph_hit": False,
+                "active_tokens": 128,
+                "total_kernels": 10,
+                "eff_hbm_bytes_ms": 1e8,
+                "eff_gemm_flops_ms": 1e11,
+            }
+
+        def kv_capacity_blocks(self):
+            return 100
+
+    dep = DeploymentSpec(model="qwen3-8b", sku="L20X")
+    oracle = StepCostOracle(dep, backend=StubBackend())
+    assert oracle.predict_step(StepSpec("prefill", (128,))).compute_ms == pytest.approx(2.0)
+
+    real_find_spec = importlib.util.find_spec
+    try:
+        importlib.util.find_spec = lambda name, *a, **kw: (  # type: ignore[assignment]
+            None if name == "GenZ" else real_find_spec(name, *a, **kw)
+        )
+        assert backend_available("genz") is False
+        with pytest.raises(BackendUnavailableError, match="inferrsi\\[gpu-s1\\]"):
+            StepCostOracle(dep)
+    finally:
+        importlib.util.find_spec = real_find_spec

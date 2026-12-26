@@ -811,3 +811,43 @@ def test_multistage_box_reuses_service_and_learns_from_verified_s4(tmp_path, mon
             assert engine.lineage_head_id == (row if hot else base)["attempt_id"]
     finally:
         box.retire_resident_box(root)
+
+
+def test_missing_gpu_s1_extra_skips_cleanly_like_mindie(gpu_task, tmp_path, monkeypatch):
+    import importlib.util
+
+    plan, base, pending, _, case = gpu_task
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: None if name == "GenZ" else real_find_spec(name, *a, **kw),
+    )
+
+    # Plan validation still works in pure Python without genz-llm installed.
+    settings = json.loads(json.dumps(plan["evaluation_settings"]))
+    _plan.validate_gpu_screening(settings)
+
+    # prepare.py marks unavailable instead of failing when gpu-s1 extra is absent.
+    prepared = prepare.prepare(settings, case)
+    assert prepared["unavailable"] == "missing_gpu_s1_extra"
+    assert prepared["table"] == []
+
+    # Settlement skips cleanly without creating adaptive state.
+    screening.record_settlement(tmp_path, plan, _settled(base))
+    assert not (tmp_path / ".private/gpu_s1/adaptive").exists()
+
+    # Round prediction records a clean skip and account.report records zero S1 consumers.
+    screening.predict(tmp_path, plan, pending)
+    doc = _read_private(tmp_path, "r01", "s1")
+    assert doc["s1"] == {"status": "skipped", "reason": "missing_gpu_s1_extra"}
+    assert all(row.get("consumers") == 0 for row in account.report(tmp_path)["attempts"])
+
+    # Auto-resolved campaign without pre-preparation also skips cleanly with zero accounting rows.
+    auto_root = tmp_path / "auto"
+    auto_plan = json.loads(json.dumps(plan))
+    auto_plan["evaluation_settings"].pop("gpu_screening", None)
+    screening.predict(auto_root, auto_plan, pending)
+    auto_doc = _read_private(auto_root, "r01", "s1")
+    assert auto_doc["s1"] == {"status": "skipped", "reason": "missing_gpu_s1_extra"}
+    assert account.report(auto_root)["attempts"] == []

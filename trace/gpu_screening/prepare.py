@@ -50,6 +50,7 @@ def prepare(
     from inferrsi.harness.executor.serving.gpu_s1 import (
         CalibrationProfile,
         StepSpec,
+        backend_available,
         extract_kineto_hotspots,
     )
 
@@ -124,17 +125,24 @@ def prepare(
     # Without timing history, retain the shapes. A round prices them within its
     # own deadline, using the latest calibration without launching a second worker.
     if missing and times:
-        limit = min(times) * case["reuse"] / 10.0 - (time.monotonic() - started)
-        if estimate < limit:
-            job = dict(
-                policy, identity=identity, steps=missing, calibration=cal_dict, budget_seconds=limit
-            )
-            if estimate > 0:
-                job["steps"] = missing[: int(limit / estimate)]
-            for row in predict(job):
-                rows[StepSpec.from_dict(row)] = row
-            if "unavailable" in job:
-                prepared["unavailable"] = job["unavailable"]
+        if not backend_available():
+            prepared["unavailable"] = "missing_gpu_s1_extra"
+        else:
+            limit = min(times) * case["reuse"] / 10.0 - (time.monotonic() - started)
+            if estimate < limit:
+                job = dict(
+                    policy,
+                    identity=identity,
+                    steps=missing,
+                    calibration=cal_dict,
+                    budget_seconds=limit,
+                )
+                if estimate > 0:
+                    job["steps"] = missing[: int(limit / estimate)]
+                for row in predict(job):
+                    rows[StepSpec.from_dict(row)] = row
+                if "unavailable" in job:
+                    prepared["unavailable"] = job["unavailable"]
 
     prepared["table"] = [rows[k] for k in shapes if k in rows]
     if times and not prepared["table"] and "unavailable" not in prepared:

@@ -6,8 +6,13 @@ from .step_oracle import StepCostOracle, capacity_failure, compare_oracle_steps
 
 
 class S1Estimator:
-    def __init__(self, *, custom_hw_path=None, hf_config_path=None):
-        self.paths = dict(custom_hw_path=custom_hw_path, hf_config_path=hf_config_path)
+    def __init__(self, *, custom_hw_path=None, hf_config_path=None, backend=None, cache_path=None):
+        self.paths = dict(
+            custom_hw_path=custom_hw_path,
+            hf_config_path=hf_config_path,
+            backend=backend,
+            cache_path=cache_path,
+        )
 
     def evaluate_round(
         self,

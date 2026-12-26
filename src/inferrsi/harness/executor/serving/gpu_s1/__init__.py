@@ -2,6 +2,14 @@
 
 from .adaptive import AdaptivePrediction, AdaptiveS1Engine, OnlineMicroCostRLS
 from .anchor_calibrator import extract_kineto_hotspots, fit_calibration, reanchor_calibration
+from .base_model import (
+    DEFAULT_BACKEND,
+    OP_FAMILIES,
+    BackendUnavailableError,
+    StepPhysicsBackend,
+    backend_available,
+    create_backend,
+)
 from .contracts import (
     AnchorSample,
     CalibrationProfile,
@@ -20,11 +28,14 @@ from .step_oracle import StepCostOracle, compare_deployments
 from .worker import parse_deployment, predict_job
 
 __all__ = [
+    "DEFAULT_BACKEND",
     "HARDWARE_SPECS",
     "MODEL_PRESETS",
+    "OP_FAMILIES",
     "AdaptivePrediction",
     "AdaptiveS1Engine",
     "AnchorSample",
+    "BackendUnavailableError",
     "CalibrationProfile",
     "DeploymentSpec",
     "GraphDiffReport",
@@ -36,8 +47,11 @@ __all__ = [
     "S1Report",
     "StepCostOracle",
     "StepCostRow",
+    "StepPhysicsBackend",
     "StepSpec",
+    "backend_available",
     "compare_deployments",
+    "create_backend",
     "diff_graph_sources",
     "extract_kineto_hotspots",
     "fit_calibration",

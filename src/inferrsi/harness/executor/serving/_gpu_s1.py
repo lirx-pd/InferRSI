@@ -20,6 +20,7 @@ from ._screening_window import window_ms
 from .gpu_s1 import worker as _gpu_worker
 from .gpu_s1.adaptive import AdaptiveS1Engine
 from .gpu_s1.anchor_calibrator import extract_kineto_hotspots
+from .gpu_s1.base_model import BackendUnavailableError, backend_available
 from .gpu_s1.compiler_audit import compare_artifacts
 from .gpu_s1.contracts import (
     AnchorSample,
@@ -101,7 +102,8 @@ def resolve_policy(settings, *, plan=None):
         identity = {**identity, **{k: getattr(dep, k) for k in ("tp", "pp", "dp", "ep")}}
         policy["identity"] = identity
         get_hardware_spec(dep.sku, custom_path=hw)
-        get_model_spec(dep.model, hf_config_path=hf)
+        if hf is not None or backend_available():
+            get_model_spec(dep.model, hf_config_path=hf)
         policy.setdefault("history", {})
         policy.setdefault("preparation_seconds", 0.0)
         policy.setdefault("noise", 0.03)
@@ -158,6 +160,12 @@ def _scope_digest(scope: dict[str, Any]) -> str:
 def _adaptive_path(root: Path, pending: dict[str, Any]) -> Path:
     return io.safe_path(
         root, f".private/gpu_s1/adaptive/{_scope_digest(_scope_dict(pending))}.json"
+    )
+
+
+def _physics_cache_path(root: Path, pending: dict[str, Any]) -> Path:
+    return io.safe_path(
+        root, f".private/gpu_s1/physics/{_scope_digest(_scope_dict(pending))}.json"
     )
 
 
@@ -538,6 +546,7 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
     candidate = io.safe_path(io.safe_path(root, pending["path"]), plan["candidate_name"])
     identity = policy["identity"]
     hw, hf = _resolve_paths_from_policy(policy)
+    cache_path = _physics_cache_path(root, pending)
     steps = _policy_steps(policy)
     cal = engine.live_calibration
     result = dict(
@@ -564,6 +573,7 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
                     policy,
                     steps=[step.to_dict() for step in steps],
                     calibration=cal.to_dict(),
+                    physics_cache_path=str(cache_path),
                     deadline=deadline,
                 )
             )["table"]
@@ -613,7 +623,9 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
     before = _gpu_worker.parse_deployment(parent_id, custom_hw_path=hw)
     after = _gpu_worker.parse_deployment(candidate_id, custom_hw_path=hw)
     pd = _gpu_worker.is_pd(identity)
-    oracle = StepCostOracle(before, calibration=cal, custom_hw_path=hw, hf_config_path=hf)
+    oracle = StepCostOracle(
+        before, calibration=cal, custom_hw_path=hw, hf_config_path=hf, cache_path=cache_path
+    )
     overlay, reports = _graph(
         parent_dir,
         candidate,
@@ -630,7 +642,9 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
             )
         return dict(result, track="config", tier="unclassified", reason="no_comparable_change")
 
-    report = S1Estimator(custom_hw_path=hw, hf_config_path=hf).evaluate_round(
+    report = S1Estimator(
+        custom_hw_path=hw, hf_config_path=hf, cache_path=cache_path
+    ).evaluate_round(
         parent_deployment=before,
         candidate_deployment=after,
         steps=steps,
@@ -763,7 +777,9 @@ def begin(
             available = min(available, limit - time.time())
     stop = start + available - min(0.05, available * 0.1)
     conditions = pending["conditions"]
-    if hot and policy.get("skip_hot_switch"):
+    if not backend_available():
+        result = _skip("missing_gpu_s1_extra")
+    elif hot and policy.get("skip_hot_switch"):
         result = _skip("hot_switch")
     elif (
         conditions != settings["conditions"]
@@ -781,6 +797,8 @@ def begin(
             )
             if time.monotonic() >= stop:
                 raise TimeoutError
+        except BackendUnavailableError:
+            result = _skip("missing_gpu_s1_extra")
         except artifact_sandbox.SandboxUnavailable:
             result = dict(
                 status="inconclusive", reason="cpu_isolation_unavailable", advice="unknown"
@@ -893,18 +911,30 @@ def _apply(root, record, settings, policy, engine):
         reference = execution["references"][-1]
         execution = execution["runs"][-1]
     hw, hf = _resolve_paths_from_policy(policy)
+    cache_path = _physics_cache_path(root, record)
     identity = policy["identity"]
     oracle = StepCostOracle(
         _gpu_worker.parse_deployment(identity, custom_hw_path=hw),
         custom_hw_path=hw,
         hf_config_path=hf,
+        cache_path=cache_path,
     )
     if _gpu_worker.is_pd(identity):
         oracle.decode_oracle = StepCostOracle(
             _gpu_worker.parse_deployment(identity, phase="decode", custom_hw_path=hw),
             custom_hw_path=hw,
             hf_config_path=hf,
+            cache_path=cache_path,
         )
+    if record["kind"] != "round":
+        # Pre-warm GenZ base step physics once during baseline/refresh settlement so
+        # subsequent candidate rounds execute in sub-millisecond time without cold import.
+        for step in _policy_steps(policy):
+            oracle.predict_step_components(step)
+        if oracle.hardware.sku != "generic":
+            oracle.kv_capacity_blocks()
+            if oracle.decode_oracle is not None:
+                oracle.decode_oracle.kv_capacity_blocks()
     anchors = _extract_anchors_from_record(execution, policy, settings)
     hotspots = _hotspots(root, execution, reference)
     mode = "cold"
@@ -997,6 +1027,8 @@ def _publish(root, history, groups, group, entry):
 def record_settlement(root, plan, record):
     """Called once the manager has revalidated measurements and selected a parent under lock."""
     if record.get("kind") not in ("baseline", "refresh", "round"):
+        return
+    if not backend_available():
         return
     assessment = record["assessment"]
     verdict = assessment["verdict"]

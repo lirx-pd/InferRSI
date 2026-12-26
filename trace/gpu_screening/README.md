@@ -6,6 +6,18 @@ passes, and which candidate becomes the comparison parent.
 
 ## Activation
 
+GPU S1 uses the open-source `GenZ-LLM-Analyzer` (`genz-llm`) theoretical model
+as its base physics engine, layered with InferRSI baseline calibration and
+online RSI evolution. Install the optional extra to enable it:
+
+```sh
+pip install 'inferrsi[gpu-s1]'
+```
+
+If the `gpu-s1` extra is not installed, GPU S1 checks the environment and skips
+cleanly (`status: "skipped"`, `reason: "missing_gpu_s1_extra"`), matching MindIE
+NPU S1 behavior without blocking the campaign.
+
 A supported vLLM service can use the default, L0 or multistage pre-check.
 The estimator reads the active stage's conditions, hardware profile and
 `serve_args`. A disaggregated deployment uses separate prefill and decode
