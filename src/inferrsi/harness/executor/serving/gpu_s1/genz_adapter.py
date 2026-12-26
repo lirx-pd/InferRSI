@@ -12,11 +12,13 @@ import hashlib
 import json
 import math
 from contextlib import suppress
+from copy import copy
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
+from ....records.artifact_primitives import file_lock
 from ....records.atomic_json import atomic_write_json
 from ...artifact_sandbox import read_regular
 from .base_model import OP_FAMILIES, BackendUnavailableError, backend_available
@@ -32,7 +34,7 @@ _DTYPE_BYTES: dict[str, float] = {
     "int4": 0.53125,
 }
 
-_CACHE_SCHEMA = 1
+_CACHE_SCHEMA = 2
 _MAX_MEM_CACHE = 512
 _RAW_STEP_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _KV_BLOCKS_CACHE: dict[str, int] = {}
@@ -50,14 +52,22 @@ def _genz_version() -> str:
         return "unknown"
 
 
-def _deployment_key(
-    deployment: DeploymentSpec, hardware: HardwareSpec, model: ModelSpec
-) -> str:
+def _deployment_key(deployment: DeploymentSpec, hardware: HardwareSpec, model: ModelSpec) -> str:
     payload = json.dumps(
         {
             "schema": _CACHE_SCHEMA,
             "genz": _genz_version(),
-            "deployment": deployment.to_dict(),
+            "deployment": {
+                key: value
+                for key, value in deployment.to_dict().items()
+                if key
+                not in (
+                    "block_size",
+                    "gpu_memory_utilization",
+                    "cuda_graph",
+                    "cudagraph_capture_sizes",
+                )
+            },
             "hardware": hardware.to_dict(),
             "model": model.to_dict(),
         },
@@ -156,7 +166,9 @@ def _to_genz_model_config(model: ModelSpec) -> Any:
         moe_inter = int(model.moe_intermediate_size or model.intermediate_size)
         kwargs["moe_intermediate_size"] = moe_inter
         kwargs["n_shared_experts"] = int(model.num_shared_experts)
-        kwargs["moe_layer_freq"] = max(1, int(model.moe_layer_freq))
+        kwargs["shared_expert_intermediate_size"] = (
+            model.shared_expert_intermediate_size or moe_inter
+        )
     return ModelConfig(**kwargs)
 
 
@@ -236,6 +248,10 @@ def resolve_genz_model(model_name: str) -> ModelSpec | None:
         num_experts_per_tok=int(getattr(cfg, "expert_top_k", 1) or 1),
         moe_intermediate_size=int(getattr(cfg, "moe_intermediate_size", 0) or 0),
         num_shared_experts=int(getattr(cfg, "n_shared_experts", 0) or 0),
+        shared_expert_intermediate_size=int(
+            getattr(cfg, "shared_expert_intermediate_size", 0) or 0
+        ),
+        first_k_dense_replace=int(getattr(cfg, "first_k_dense_replace", 0) or 0),
         moe_layer_freq=max(1, int(getattr(cfg, "moe_layer_freq", 1) or 1)),
     )
 
@@ -267,19 +283,10 @@ def _load_disk_cache(path: Path | None) -> dict[str, Any]:
     return {"schema": _CACHE_SCHEMA, "steps": {}, "kv_blocks": {}}
 
 
-def _save_disk_cache(path: Path | None, doc: dict[str, Any]) -> None:
-    if path is None:
-        return
-    with suppress(OSError, ValueError):
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_write_json(path, doc)
-
-
 class GenZStepBackend:
     """Open-source theoretical step-physics backend powered by GenZ-LLM-Analyzer.
 
-    Lazily imports GenZ only on cache miss so warm CLI subprocess rounds reuse
-    exact GenZ outputs in sub-millisecond time without re-importing plotting deps.
+    A warm physics cache permits reuse across CLI processes without model execution.
     """
 
     name = "genz"
@@ -348,13 +355,42 @@ class GenZStepBackend:
             bits="bf16",
         )
 
-    def _effective_ep(self) -> int:
-        if self.model.num_experts <= 1:
-            return 1
-        ep = max(1, int(self.deployment.ep))
-        if ep <= self.model.num_experts and self.model.num_experts % ep == 0:
-            return ep
-        return 1
+    def _moe_layers(self, tokens, attention_group):
+        """Partition routed assignments evenly, keeping idle expert weights resident."""
+        from GenZ.Models.ffn import ffn_prefill
+        from GenZ.parallelism import ParallelismConfig
+
+        cfg = copy(self._model_cfg)
+        dep = self.deployment
+        ep = dep.ep
+        if ep not in (1, dep.tp * dep.dp) or cfg.num_experts % ep:
+            raise ValueError("Unsupported expert group for this deployment")
+        if not 1 <= cfg.expert_top_k <= cfg.num_experts:
+            raise ValueError("Invalid number of routed experts")
+        # vLLM reuses TP ranks for EP. Only unsharded experts span the whole EP group.
+        group = ParallelismConfig(tensor_parallel=1 if ep > 1 else dep.tp, expert_parallel=ep)
+        cfg.intermediate_size = cfg.moe_intermediate_size
+        local = cfg.num_experts // ep
+        routes = math.ceil(tokens * cfg.expert_top_k * (dep.dp if ep > 1 else 1) / ep)
+        per_expert, remainder = divmod(routes, local)
+        layers = []
+        for row in ffn_prefill(cfg, group, tokens):
+            if row[0] not in ("up+gate", "down"):
+                layers.append(row)
+                continue
+            # GenZ truncates fractional tokens per expert. Split into the two adjacent loads.
+            axis = 1 if row[0] == "up+gate" else 3
+            for count, load in ((remainder, per_expert + 1), (local - remainder, per_expert)):
+                if count:
+                    part = row.copy()
+                    part[axis] = row[axis] // local * count
+                    part[2] = load
+                    layers.append(part)
+        if cfg.n_shared_experts:
+            cfg.num_experts = 1
+            cfg.intermediate_size = cfg.shared_expert_intermediate_size * cfg.n_shared_experts
+            layers.extend(ffn_prefill(cfg, attention_group, tokens))
+        return layers
 
     def _step_to_genz_workload(
         self, step: StepSpec
@@ -379,9 +415,7 @@ class GenZStepBackend:
             return [], decode_kv, len(decode_kv)
         if step.prefill_tokens:
             prefixes = step.prefill_prefixes or (int(step.prefix),) * len(step.prefill_tokens)
-            prefill_kv = [
-                (int(p), max(1, int(c))) for p, c in zip(prefixes, step.prefill_tokens)
-            ]
+            prefill_kv = [(int(p), max(1, int(c))) for p, c in zip(prefixes, step.prefill_tokens)]
         elif not step.decode_contexts and step.lengths:
             prefill_kv = [(int(step.prefix), max(1, int(L))) for L in step.lengths]
         else:
@@ -391,68 +425,101 @@ class GenZStepBackend:
         return prefill_kv, decode_kv, max(1, active)
 
     def _run_genz_df(self, step: StepSpec) -> tuple[Any, int]:
+        """Use GenZ's in-memory operator API for heterogeneous prefill and decode."""
         self._ensure_genz()
-        from GenZ.analyse_model import get_model_df
-        from GenZ.Models import create_full_chunked_model, create_full_decode_model
+        from GenZ.analyse_model import analysis_model
+        from GenZ.Models.attention import mha_flash_attention_chunked
+        from GenZ.Models.embedding import input_embedding, output_embedding
+        from GenZ.Models.ffn import ffn_prefill
+        from GenZ.Models.get_language_model import end_repeat_layers, repeat_layers
+        from GenZ.Models.utils import CollectiveType, OpType
+        from GenZ.parallelism import ParallelismConfig
 
-        prefill_kv, decode_kv, active_tokens = self._step_to_genz_workload(step)
-        ep = self._effective_ep()
-        use_moe_decode = (
-            self.model.num_experts > 1
-            and not prefill_kv
-            and bool(decode_kv)
-            and (active_tokens * max(1, self.model.num_experts_per_tok) < self.model.num_experts)
-        )
-        if use_moe_decode:
-            mean_ctx = max(1, int(round(sum(decode_kv) / len(decode_kv))))
-            model_ops = create_full_decode_model(
-                name=self._model_cfg,
-                input_tokens=mean_ctx,
-                tensor_parallel=self.deployment.tp,
-                pipeline_parallel=self.deployment.pp,
-                expert_parallel=ep,
+        prefill, decode, tokens = self._step_to_genz_workload(step)
+        model, dep = self.model, self.deployment
+        group = ParallelismConfig(tensor_parallel=dep.tp)
+        cfg = self._model_cfg
+        if (
+            dep.pp > model.num_hidden_layers
+            or model.moe_layer_freq < 1
+            or not 0 <= model.first_k_dense_replace <= model.num_hidden_layers
+        ):
+            raise ValueError("Invalid layer partition")
+        if max(1, math.ceil(cfg.num_attention_heads / dep.tp)) % math.ceil(
+            cfg.num_key_value_heads / dep.tp
+        ):
+            raise ValueError("Unsupported attention head partition")
+        attention = mha_flash_attention_chunked(cfg, group, tokens, prefill, decode)
+        layers = input_embedding(cfg, group, tokens - len(decode))
+        # Layer costs are additive, so one repeat per distinct FFN layout suffices.
+        routed = 0
+        if model.num_experts > 1:
+            routed = (
+                model.num_hidden_layers // model.moe_layer_freq
+                - model.first_k_dense_replace // model.moe_layer_freq
             )
-            df = get_model_df(
-                model_ops,
-                self._system,
-                self._unit,
-                batch_size=len(decode_kv),
-                intermediate_on_chip=True,
-            )
-        else:
-            model_ops = create_full_chunked_model(
-                name=self._model_cfg,
-                prefill_kv_sizes=prefill_kv,
-                decode_kv_sizes=decode_kv,
-                tensor_parallel=self.deployment.tp,
-                pipeline_parallel=self.deployment.pp,
-                expert_parallel=ep,
-            )
-            df = get_model_df(
-                model_ops, self._system, self._unit, batch_size=1, intermediate_on_chip=True
-            )
-        return df, active_tokens
+        for count, moe in ((model.num_hidden_layers - routed, False), (routed, True)):
+            if count:
+                dense = copy(cfg)
+                dense.num_experts = 1
+                ffn = self._moe_layers(tokens, group) if moe else ffn_prefill(dense, group, tokens)
+                layers += repeat_layers(count) + attention + ffn + end_repeat_layers(count)
+        if dep.pp > 1:
+            transfer = [
+                "Message Pass",
+                tokens,
+                cfg.hidden_size,
+                1,
+                1,
+                1,
+                CollectiveType.MessagePass,
+                OpType.Sync,
+            ]
+            layers += repeat_layers(dep.pp - 1) + [transfer] + end_repeat_layers(dep.pp - 1)
+        layers += output_embedding(cfg, group, tokens)
+        # GenZ's CSV loader inserts a unit batch axis for chunked operator shapes.
+        dims = [[name, 1, *shape] for name, *shape in layers]
+        return analysis_model(dims, self._system, self._unit, intermediate_on_chip=True), tokens
 
     def _disk(self) -> dict[str, Any]:
         if self._disk_cache is None:
             self._disk_cache = _load_disk_cache(self._cache_path)
         return self._disk_cache
 
+    def _store(self, section, key, value):
+        path = self._cache_path
+        if path is None or key in self._disk()[section]:
+            return
+        # Parent, candidate and disaggregated roles may interleave writes to this scope.
+        with suppress(OSError, ValueError):
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with file_lock(path.with_suffix(".lock")):
+                doc = _load_disk_cache(path)
+                doc[section][key] = value
+                atomic_write_json(path, doc)
+                self._disk_cache = doc
+
     def predict_raw_step(self, step: StepSpec) -> dict[str, Any]:
         skey = _step_key(step)
-        mem_key = (self._dep_key, skey)
-        full_key = f"{self._dep_key}:{skey}"
+        # Only the launch mode affects the raw cost for an otherwise identical step.
+        cuda_graph_hit = (
+            step.phase == "decode"
+            and self.deployment.cuda_graph
+            and len(step.lengths) <= max(self.deployment.cudagraph_capture_sizes, default=0)
+        )
+        key = self._dep_key + ("g" if cuda_graph_hit else "e")
+        mem_key = (key, skey)
+        full_key = f"{key}:{skey}"
         cached = _RAW_STEP_CACHE.get(mem_key)
         if cached is not None:
-            if self._cache_path is not None and full_key not in self._disk()["steps"]:
-                doc = self._disk()
-                doc["steps"][full_key] = cached
-                _save_disk_cache(self._cache_path, doc)
+            self._store("steps", full_key, cached)
             return cached
 
         if self._cache_path is not None:
             disk_entry = self._disk()["steps"].get(full_key)
             if isinstance(disk_entry, dict):
+                if len(_RAW_STEP_CACHE) >= _MAX_MEM_CACHE:
+                    _RAW_STEP_CACHE.clear()
                 _RAW_STEP_CACHE[mem_key] = disk_entry
                 return disk_entry
 
@@ -528,7 +595,8 @@ class GenZStepBackend:
             else:
                 op_m[fam] += mt
 
-            total_flops += 2.0 * mflops * 1e6 * mult
+            # The roofline table already counts both floating-point operations of each MAC.
+            total_flops += mflops * 1e6 * mult
             total_bytes += float(tot_mb) * (1024.0 * 1024.0) * mult
 
             # FlashAttention executes all requests in the batch within one fused kernel per layer.
@@ -540,12 +608,6 @@ class GenZStepBackend:
                 op_kernels += mult
 
         total_kernels = op_kernels + 4 * self.model.num_hidden_layers
-        max_cg = max(self.deployment.cudagraph_capture_sizes, default=0)
-        cuda_graph_hit = (
-            step.phase == "decode"
-            and self.deployment.cuda_graph
-            and active_tokens <= max_cg
-        )
         launch_us = (
             self.hardware.launch_overhead_cudagraph_us
             if cuda_graph_hit
@@ -565,9 +627,7 @@ class GenZStepBackend:
         eff_hbm_bytes_ms = max(
             1e-9, self.hardware.hbm_bw_gb_s * self.hardware.default_memory_eff * 1e6
         )
-        eff_gemm_flops_ms = max(
-            1e-9, self._eff_tflops * self.hardware.default_compute_eff * 1e9
-        )
+        eff_gemm_flops_ms = max(1e-9, self._eff_tflops * self.hardware.default_compute_eff * 1e9)
 
         result = {
             "compute_ms": compute_ms,
@@ -590,24 +650,22 @@ class GenZStepBackend:
         if len(_RAW_STEP_CACHE) >= _MAX_MEM_CACHE:
             _RAW_STEP_CACHE.clear()
         _RAW_STEP_CACHE[mem_key] = result
-        if self._cache_path is not None:
-            doc = self._disk()
-            doc["steps"][f"{self._dep_key}:{skey}"] = result
-            _save_disk_cache(self._cache_path, doc)
+        self._store("steps", full_key, result)
         return result
 
     def kv_capacity_blocks(self) -> int:
-        cached = _KV_BLOCKS_CACHE.get(self._dep_key)
+        dep = self.deployment
+        key = f"{self._dep_key}:{dep.block_size}:{dep.gpu_memory_utilization}"
+        cached = _KV_BLOCKS_CACHE.get(key)
         if cached is not None:
-            if self._cache_path is not None and self._dep_key not in self._disk()["kv_blocks"]:
-                doc = self._disk()
-                doc["kv_blocks"][self._dep_key] = cached
-                _save_disk_cache(self._cache_path, doc)
+            self._store("kv_blocks", key, cached)
             return cached
         if self._cache_path is not None:
-            disk_val = self._disk()["kv_blocks"].get(self._dep_key)
+            disk_val = self._disk()["kv_blocks"].get(key)
             if isinstance(disk_val, int):
-                _KV_BLOCKS_CACHE[self._dep_key] = disk_val
+                if len(_KV_BLOCKS_CACHE) >= _MAX_MEM_CACHE:
+                    _KV_BLOCKS_CACHE.clear()
+                _KV_BLOCKS_CACHE[key] = disk_val
                 return disk_val
 
         probe = self.predict_raw_step(StepSpec("decode", (16,)))
@@ -626,9 +684,6 @@ class GenZStepBackend:
 
         if len(_KV_BLOCKS_CACHE) >= _MAX_MEM_CACHE:
             _KV_BLOCKS_CACHE.clear()
-        _KV_BLOCKS_CACHE[self._dep_key] = blocks
-        if self._cache_path is not None:
-            doc = self._disk()
-            doc["kv_blocks"][self._dep_key] = blocks
-            _save_disk_cache(self._cache_path, doc)
+        _KV_BLOCKS_CACHE[key] = blocks
+        self._store("kv_blocks", key, blocks)
         return blocks

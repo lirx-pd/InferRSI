@@ -131,6 +131,8 @@ class ModelSpec:
     qk_rope_head_dim: int = 0
     qk_nope_head_dim: int = 0
     v_head_dim: int = 0
+    shared_expert_intermediate_size: int = 0
+    first_k_dense_replace: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

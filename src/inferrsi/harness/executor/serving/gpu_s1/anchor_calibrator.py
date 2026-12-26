@@ -198,6 +198,8 @@ def fit_calibration(
     oracle: StepCostOracle,
     anchors: Sequence[AnchorSample],
     *,
+    components: Sequence[dict[str, Any]] | None = None,
+    launch_overhead_us: float | None = None,
     ridge: float = 1e-4,
     hotspot_shares: dict[str, float] | None = None,
     auto_eager_floor: bool = True,
@@ -214,6 +216,8 @@ def fit_calibration(
     """
     if not anchors:
         raise ValueError("At least one AnchorSample is required for calibration")
+    if components is not None and len(components) != len(anchors):
+        raise ValueError("Every measured anchor needs matching deployment components")
     if not is_nonnegative_finite(ridge):
         raise ValueError(f"ridge must be finite and >= 0, got {ridge!r}")
 
@@ -227,13 +231,21 @@ def fit_calibration(
             )
         if not is_positive_finite(anchor.weight):
             raise ValueError(f"Anchor[{idx}].weight must be positive finite, got {anchor.weight!r}")
-        comp = oracle.predict_step_components(anchor.step)
+        comp = (
+            components[idx]
+            if components is not None
+            else oracle.predict_step_components(anchor.step)
+        )
+        overhead = float(comp["overhead_ms"])
+        if launch_overhead_us is not None:
+            eager_us = oracle.hardware.launch_overhead_eager_us
+            overhead *= launch_overhead_us / max(0.1, eager_us)
         rows.append(
             (
                 float(comp["compute_ms"]),
                 float(comp["memory_ms"]),
                 float(comp["comm_ms"]),
-                float(comp["overhead_ms"]),
+                overhead,
                 float(anchor.observed_ms),
                 float(anchor.weight),
             )
@@ -304,7 +316,7 @@ def fit_calibration(
         beta_compute=theta[1],
         beta_memory=theta[2],
         beta_comm=theta[3],
-        launch_overhead_us=None,
+        launch_overhead_us=launch_overhead_us,
         status="baseline_anchored",
         anchor_count=len(anchors),
         loo_mape=loo_mape,
@@ -320,6 +332,7 @@ def reanchor_calibration(
     oracle: StepCostOracle,
     anchors: Sequence[AnchorSample],
     *,
+    components: Sequence[dict[str, Any]] | None = None,
     prior_profile: CalibrationProfile | None = None,
     ridge: float = 1e-4,
     hotspot_shares: dict[str, float] | None = None,
@@ -354,6 +367,8 @@ def reanchor_calibration(
     return fit_calibration(
         oracle,
         anchors,
+        components=components,
+        launch_overhead_us=prior_profile.launch_overhead_us if prior_profile else None,
         ridge=ridge,
         hotspot_shares=merged_hotspots,
         auto_eager_floor=auto_eager_floor,

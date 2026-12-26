@@ -33,6 +33,7 @@ from .gpu_s1.graph_diff import diff_graph_sources
 from .gpu_s1.pipeline import S1Estimator
 from .gpu_s1.specs import get_hardware_spec, get_model_spec
 from .gpu_s1.step_oracle import StepCostOracle
+from .gpu_s1.workload import cost_features, matrix_steps, scheduler_latency, window_costs
 
 _MAX_SOURCE_BYTES = 2 << 20
 _DEFAULT_AUTO_STEPS: tuple[dict[str, Any], ...] = (
@@ -109,6 +110,16 @@ def resolve_policy(settings, *, plan=None):
         policy.setdefault("noise", 0.03)
         policy.setdefault("reuse", max(1, (plan or {}).get("round_limit") or 10))
         policy.setdefault("table", [])
+        policy.pop("_matrix", None)
+        if "steps" not in raw and not policy["table"] and not policy.get("window"):
+            config = settings.get("sampling", {}).get("s4", {})
+            workload = matrix_steps(config)
+            if workload:
+                policy["_matrix"] = config
+                policy["steps"] = [
+                    step.to_dict()
+                    for step in dict.fromkeys(s for group in workload.values() for s in group)
+                ]
         policy.setdefault(
             "steps",
             policy["table"] or ([] if policy.get("window") else list(_DEFAULT_AUTO_STEPS)),
@@ -164,9 +175,7 @@ def _adaptive_path(root: Path, pending: dict[str, Any]) -> Path:
 
 
 def _physics_cache_path(root: Path, pending: dict[str, Any]) -> Path:
-    return io.safe_path(
-        root, f".private/gpu_s1/physics/{_scope_digest(_scope_dict(pending))}.json"
-    )
+    return io.safe_path(root, f".private/gpu_s1/physics/{_scope_digest(_scope_dict(pending))}.json")
 
 
 def startup(root: Path, box: bool) -> str:
@@ -348,6 +357,7 @@ def _extract_anchors_from_record(
         from ...evaluator._s4_matrix import matrix
 
         requests = {request.kind: request for request in matrix(profile)}
+        workload = matrix_steps(settings["sampling"]["s4"])
         scenario = settings["scenarios"][0]["id"]
         for kind, request in requests.items():
             rows = [
@@ -359,9 +369,12 @@ def _extract_anchors_from_record(
                 continue
             length = request.input_tokens
             prefix = request.prefix_tokens if kind == "P" else 0
+            # The protocol retains a bucket TPOT, not the individual device steps.
+            group = workload[kind]
+            decode = max((s for s in group if s.phase == "decode"), key=group.get)
             for key, step in (
                 ("ttft", StepSpec("prefill", (length,), prefix=prefix)),
-                ("tpot", StepSpec("decode", (length,))),
+                ("tpot", decode),
             ):
                 observed = median(r[key] for r in rows)
                 if is_positive_finite(observed):
@@ -557,26 +570,42 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
         regime_epoch=engine.regime_epoch,
         hardware=identity["sku"],
     )
+    parent_id = candidate_id = identity
+    entry = (policy.get("deployment") or {}).get("entry")
+    if entry:
+        parent_id = _deployment_override(parent_dir, entry, identity)
+        candidate_id = _deployment_override(candidate, entry, identity)
     window = policy.get("window")
     if window and ("R2_scheduler" in buckets or not buckets):
-        source = _read(candidate, window["entry"], 65536)
-        table = policy.get("table")
-        if (
-            not table
-            or hw
-            or hf
-            or CalibrationProfile.from_dict(policy.get("calibration", {})) != cal
-            or {StepSpec.from_dict(row) for row in table} != set(steps)
-        ):
-            table = _gpu_worker.predict_job(
+
+        def price(deployment, shapes):
+            return _gpu_worker.predict_job(
                 dict(
                     policy,
-                    steps=[step.to_dict() for step in steps],
+                    identity=deployment,
+                    steps=[step.to_dict() for step in shapes],
                     calibration=cal.to_dict(),
                     physics_cache_path=str(cache_path),
                     deadline=deadline,
                 )
             )["table"]
+
+        def table_for(deployment):
+            prepared = policy.get("table")
+            if (
+                prepared
+                and not hw
+                and not hf
+                and deployment == identity
+                and CalibrationProfile.from_dict(policy.get("calibration", {})) == cal
+                and {StepSpec.from_dict(row) for row in prepared} == set(steps)
+            ):
+                return prepared
+            return price(deployment, steps)
+
+        source = _read(candidate, window["entry"], 65536)
+        table = table_for(candidate_id)
+        old_table = table if candidate_id == parent_id else table_for(parent_id)
         (batches,) = artifact_sandbox.replay(
             source, [[window["requests"], table]], deadline=deadline
         )
@@ -586,14 +615,40 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
             # A promoted scheduler may make different decisions after recalibration.
             source = _read(parent_dir, window["entry"], 65536)
             (previous,) = artifact_sandbox.replay(
-                source, [[window["requests"], table]], deadline=deadline
+                source, [[window["requests"], old_table]], deadline=deadline
             )
-        current = window_ms(window, table, batches)
-        baseline = window_ms(window, table, previous)
+        new_events, old_events = [], []
+        current = window_ms(window, table, batches, timeline=new_events)
+        baseline = window_ms(window, old_table, previous, timeline=old_events)
         if current is None or not io.positive_number(baseline):
             return dict(result, reason="uncovered_window", track="scheduler")
+        result["window_ms"] = current
+        config = _settings(plan, pending).get("sampling", {}).get("s4", {})
+        workload = matrix_steps(config) if window["phase"] == "prefill" else {}
+        if workload and "prompt" in window["requests"][0]:
+            decode = {s for group in workload.values() for s in group if s.phase == "decode"}
+
+            def decode_costs(deployment):
+                costs = {StepSpec.from_dict(r): r["ms"] for r in price(deployment, decode)}
+                return {
+                    k: sum(n * costs[s] for s, n in group.items() if s in costs)
+                    for k, group in workload.items()
+                }
+
+            old_decode = decode_costs(parent_id)
+            new_decode = old_decode if parent_id == candidate_id else decode_costs(candidate_id)
+            a = scheduler_latency(config, window, old_events, old_decode)
+            b = scheduler_latency(config, window, new_events, new_decode)
+            if a and b:
+                baseline, current = a, b
+        features = cost_features(
+            window_costs(window, old_events, baseline), window_costs(window, new_events, current)
+        )
         ap = engine.predict(
-            phys_delta=current / baseline - 1, track="scheduler", parent_ms=baseline
+            phys_delta=current / baseline - 1,
+            track="scheduler",
+            parent_ms=baseline,
+            cost_features=features,
         )
         result.update(ap.to_dict())
         return dict(
@@ -602,9 +657,8 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
             tier="tier_b_coarse",
             reason="ok",
             batches=batches,
-            window_ms=current,
             parent_ms=baseline,
-            candidate_ms=current,
+            candidate_ms=baseline * (1 + ap.relative_change),
         )
 
     kernel = (policy.get("kernel") or {}).get("entry")
@@ -615,11 +669,6 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
         )
         return result
 
-    parent_id = candidate_id = identity
-    entry = (policy.get("deployment") or {}).get("entry")
-    if entry:
-        parent_id = _deployment_override(parent_dir, entry, identity)
-        candidate_id = _deployment_override(candidate, entry, identity)
     before = _gpu_worker.parse_deployment(parent_id, custom_hw_path=hw)
     after = _gpu_worker.parse_deployment(candidate_id, custom_hw_path=hw)
     pd = _gpu_worker.is_pd(identity)
@@ -648,6 +697,7 @@ def _prediction(root, plan, pending, policy, engine, buckets, file_buckets, dead
         parent_deployment=before,
         candidate_deployment=after,
         steps=steps,
+        workload=matrix_steps(policy.get("_matrix", {})),
         decode_deployment=_gpu_worker.parse_deployment(parent_id, phase="decode", custom_hw_path=hw)
         if pd
         else None,
@@ -903,7 +953,7 @@ def _feedback(record, settings, engine, oracle, anchors, hotspots, s1):
     )
 
 
-def _apply(root, record, settings, policy, engine):
+def _apply(root, record, settings, policy, engine, candidate_name):
     aid = record["attempt_id"]
     execution = record["execution"]
     reference = record
@@ -913,6 +963,12 @@ def _apply(root, record, settings, policy, engine):
     hw, hf = _resolve_paths_from_policy(policy)
     cache_path = _physics_cache_path(root, record)
     identity = policy["identity"]
+    entry = (policy.get("deployment") or {}).get("entry")
+    if entry:
+        directory = io.safe_path(root, reference["path"])
+        if record["kind"] != "refresh":
+            directory = io.safe_path(directory, candidate_name)
+        identity = _deployment_override(directory, entry, identity)
     oracle = StepCostOracle(
         _gpu_worker.parse_deployment(identity, custom_hw_path=hw),
         custom_hw_path=hw,
@@ -927,8 +983,7 @@ def _apply(root, record, settings, policy, engine):
             cache_path=cache_path,
         )
     if record["kind"] != "round":
-        # Pre-warm GenZ base step physics once during baseline/refresh settlement so
-        # subsequent candidate rounds execute in sub-millisecond time without cold import.
+        # Charge the initial shape evaluation to baseline or refresh settlement.
         for step in _policy_steps(policy):
             oracle.predict_step_components(step)
         if oracle.hardware.sku != "generic":
@@ -994,7 +1049,7 @@ def _settle(root, plan, record):
         _publish(root, history, groups, group, previous)
         if previous["attempt_id"] == aid:
             return
-    entry = _apply(root, record, settings, policy, engine)
+    entry = _apply(root, record, settings, policy, engine, plan["candidate_name"])
     engine.last_settlement = entry
     state = _adaptive_path(root, record)
     state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

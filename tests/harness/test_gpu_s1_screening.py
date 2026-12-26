@@ -21,6 +21,10 @@ from tests.fixtures.service_reuse import campaign as campaign
 from tests.harness import test_screening_stage_box_ready as box
 from tests.harness.test_screening_replay import _make_service_campaign
 
+requires_genz = pytest.mark.skipif(
+    not screening.backend_available(), reason="requires inferrsi[gpu-s1]"
+)
+
 
 @pytest.fixture
 def gpu_task(tmp_path):
@@ -115,6 +119,7 @@ def _read_private(root: Path, attempt_id: str, name: str) -> dict:
     return json.loads((root / f".private/gpu_s1/{attempt_id}/{name}.json").read_bytes())
 
 
+@requires_genz
 def test_prepare_and_validate_generic_gpu_screening(gpu_task, monkeypatch):
     plan, _, _, policy, case = gpu_task
     settings = plan["evaluation_settings"]
@@ -138,6 +143,7 @@ def test_prepare_and_validate_generic_gpu_screening(gpu_task, monkeypatch):
         _plan.validate_gpu_screening(bad_settings)
 
 
+@requires_genz
 def test_custom_sku_alias_survives_preparation_prediction_and_settlement(gpu_task, tmp_path):
     plan, base, pending, _, case = gpu_task
     settings = plan["evaluation_settings"]
@@ -174,6 +180,7 @@ def _settled(pending, *, selected=False, measurements=None, **extra):
 
 
 @pytest.mark.parametrize("automatic", [False, True])
+@requires_genz
 def test_graph_diff_prediction_and_closed_loop_settlement(gpu_task, tmp_path, automatic):
     plan, base, pending, _, _ = gpu_task
     if automatic:
@@ -208,6 +215,7 @@ def test_graph_diff_prediction_and_closed_loop_settlement(gpu_task, tmp_path, au
     assert acct["adaptive_progress"][0]["observed_rounds"] == 1
 
 
+@requires_genz
 def test_account_uses_recorded_elapsed_time_and_rejects_symlinks(gpu_task, tmp_path):
     plan, _, pending, _, _ = gpu_task
     screening.predict(tmp_path, plan, pending)
@@ -223,6 +231,7 @@ def test_account_uses_recorded_elapsed_time_and_rejects_symlinks(gpu_task, tmp_p
         account.report(tmp_path)
 
 
+@requires_genz
 def test_maximize_objective_inverts_to_latency_convention(gpu_task, tmp_path):
     plan, _, pending, _, _ = gpu_task
     plan["evaluation_settings"]["ranking"] = ["throughput"]
@@ -234,6 +243,7 @@ def test_maximize_objective_inverts_to_latency_convention(gpu_task, tmp_path):
     assert fb["updates"][0]["actual_relative_change"] == pytest.approx(-0.20)
 
 
+@requires_genz
 def test_scheduler_window_replay_and_skip_guards(gpu_task, tmp_path, monkeypatch):
     plan, baseline_attempt, pending, policy, _ = gpu_task
     policy["window"] = {
@@ -321,6 +331,7 @@ def test_prepared_settings_pass_full_service_validation(history, gpu_task):
 
 
 @pytest.mark.parametrize("mode", ["default", "l0", "multistage"])
+@requires_genz
 def test_real_session_detects_model_change(tmp_path, capsys, mode):
     task = _make_service_campaign(tmp_path, capsys, "service")
     task["config"].write_text(json.dumps(_gpu_settings()))
@@ -361,6 +372,7 @@ def test_real_session_detects_model_change(tmp_path, capsys, mode):
 
 
 @pytest.mark.parametrize("mode", ["automatic", "prepared", "staged"])
+@requires_genz
 def test_refresh_uses_current_deployment_and_reference(campaign, mode):
     from tests.apps.test_staged_evaluation import change_formal, configure
 
@@ -418,6 +430,7 @@ def test_refresh_uses_current_deployment_and_reference(campaign, mode):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Resident Box uses Unix sockets")
+@requires_genz
 def test_resident_box_learns_after_cleanup(tmp_path, monkeypatch):
     leases = tmp_path / "leases"
     monkeypatch.setenv("INFERRSI_BOX_LEASE_DIR", str(leases))
@@ -436,6 +449,7 @@ def test_resident_box_learns_after_cleanup(tmp_path, monkeypatch):
         box.retire_resident_box(root)
 
 
+@requires_genz
 def test_recovery_after_publication_interruption(gpu_task, tmp_path, monkeypatch):
     plan, base, pending, _, _ = gpu_task
     original = screening.durable_write_json
@@ -463,6 +477,7 @@ def test_recovery_after_publication_interruption(gpu_task, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("persistent", [False, True])
+@requires_genz
 def test_interrupted_feedback_published_once(gpu_task, tmp_path, monkeypatch, persistent):
     plan, base, pending, _, _ = gpu_task
     original = screening.durable_write_json
@@ -492,6 +507,7 @@ def test_interrupted_feedback_published_once(gpu_task, tmp_path, monkeypatch, pe
 
 
 @pytest.mark.parametrize("explicit", [True, False])
+@requires_genz
 def test_promoted_parent_supersedes_frozen_source_and_l0_paths(gpu_task, tmp_path, explicit):
     from inferrsi.harness.evaluator import _l1_timing
 
@@ -521,6 +537,7 @@ def test_promoted_parent_supersedes_frozen_source_and_l0_paths(gpu_task, tmp_pat
     assert _read_private(tmp_path, "r01", "s1")["s1"]["layer_edits"]["clone"] == -1
 
 
+@requires_genz
 def test_cold_fallback_replaces_hot_skip_and_preserves_route(gpu_task, tmp_path):
     plan, _, pending, policy, _ = gpu_task
     policy["skip_hot_switch"] = True
@@ -532,6 +549,7 @@ def test_cold_fallback_replaces_hot_skip_and_preserves_route(gpu_task, tmp_path)
     assert doc["s1"]["buckets"] == ["R3_model_graph"] and doc["s1"]["track"] == "graph"
 
 
+@requires_genz
 def test_scheduler_reprices_promoted_parent_and_charges_full_cost(gpu_task, tmp_path, monkeypatch):
     plan, base, pending, policy, _ = gpu_task
     del policy["graph"]
@@ -631,6 +649,7 @@ def test_gpu_s1_reads_verified_kineto_and_rejects_other_bindings(gpu_task, tmp_p
     assert screening._hotspots(tmp_path, execution, dict(base, attempt_id="other")) is None
 
 
+@requires_genz
 def test_real_s4_task_without_sku_and_explicit_model_path(tmp_path):
     from inferrsi.harness.executor.serving.gpu_s1 import get_model_spec
     from inferrsi.harness.executor.serving.hardware import configure_hardware
@@ -718,6 +737,76 @@ def test_anchor_units_and_no_unrelated_minimize_fallback(gpu_task):
     assert anchor.observed_ms == 18000
 
 
+@requires_genz
+def test_retained_deployment_features_survive_rejected_round_and_refresh(gpu_task, tmp_path):
+    plan, base, pending, policy, _ = gpu_task
+    del policy["graph"]
+    policy["deployment"] = {"entry": "deployment.json"}
+    parent = tmp_path / pending["parent"]["path"]
+    candidate = tmp_path / pending["path"] / "candidate"
+    (candidate / "model.py").write_bytes((parent / "model.py").read_bytes())
+    (parent / "deployment.json").write_text('{"cuda_graph":false}')
+    (candidate / "deployment.json").write_text('{"cuda_graph":true}')
+    screening.record_settlement(tmp_path, plan, _settled(base))
+    screening.predict(tmp_path, plan, pending)
+    result = _settled(pending, measurements=base["measurements"])
+    screening.record_settlement(tmp_path, plan, result)
+    engine = AdaptiveS1Engine.load(screening._adaptive_path(tmp_path, pending))
+    modes = {
+        row["id"]: row["components"]["cuda_graph_hit"]
+        for row in engine.to_dict()["anchors"]
+        if row["anchor"]["step"]["phase"] == "decode"
+    }
+    assert modes == {"base": False, "r01": True}
+    refresh = dict(base, attempt_id="refresh", kind="refresh")
+    settled = _settled(
+        refresh, references=[dict(pending["parent"], attempt_id="new")], runs=[result["execution"]]
+    )
+    screening.record_settlement(tmp_path, plan, settled)
+    engine = AdaptiveS1Engine.load(screening._adaptive_path(tmp_path, pending))
+    assert engine.lineage_head_id == "new"
+    assert not engine.to_dict()["anchors"][-1]["components"]["cuda_graph_hit"]
+
+
+@pytest.mark.parametrize("concurrency", [1, 2, 3, 4, 8, 16])
+def test_matrix_steps_preserve_token_counts_and_concurrency(concurrency):
+    from inferrsi.harness.evaluator._s4_matrix import matrix
+    from inferrsi.harness.executor.serving.gpu_s1.workload import matrix_latency
+
+    config = _gpu_settings()
+    config["sampling"] = {"s4": {"profile": "mixed", "concurrency": concurrency}}
+    policy = screening.resolve_policy(config)
+    steps = screening._policy_steps(policy)
+    assert max(len(step.lengths) for step in steps) == concurrency
+    groups = screening.matrix_steps(json.loads(json.dumps(policy))["_matrix"])
+    for request in matrix("mixed"):
+        assert sum(groups[request.kind].values()) == pytest.approx(request.output_tokens)
+    assert matrix_latency(groups, dict.fromkeys(steps, 5.0)) == pytest.approx(5)
+    config["gpu_screening"] = {"steps": [{"phase": "decode", "lengths": [12]}]}
+    assert len(screening._policy_steps(screening.resolve_policy(config))) == 1
+
+
+def test_scheduler_matrix_prices_waiting_and_decode_only_for_complete_work():
+    from inferrsi.harness.evaluator._s4_matrix import matrix
+    from inferrsi.harness.executor.serving.gpu_s1.workload import scheduler_latency
+
+    config = {"profile": "short", "concurrency": 1}
+    requests = matrix("short")
+    window = {
+        "requests": [
+            {"prompt": r.ordinal, "length": r.input_tokens // (2 if r.kind == "P" else 1)}
+            for r in requests
+        ]
+    }
+    timeline = [(i + 1, 1.0, [i]) for i in range(len(requests))]
+    decode = {r.kind: 10 for r in requests}
+    assert scheduler_latency(config, window, timeline, decode) == pytest.approx(11)
+    config["concurrency"] = 4
+    assert scheduler_latency(config, window, timeline, decode) > 11
+    assert scheduler_latency(config, window, timeline[:-1], decode) is None
+
+
+@requires_genz
 def test_deployment_and_kernel_artifacts_are_compared_as_data(gpu_task, tmp_path):
     plan, _, pending, policy, _ = gpu_task
     del policy["graph"]
@@ -740,6 +829,7 @@ def test_deployment_and_kernel_artifacts_are_compared_as_data(gpu_task, tmp_path
     assert report["reason"] == "increased_spills" and report["advice"] == "unknown"
 
 
+@requires_genz
 def test_large_graph_parser_timeout_preserves_attempt_budget(gpu_task, tmp_path, monkeypatch):
     plan, _, pending, _, _ = gpu_task
     source = tmp_path / pending["path"] / "candidate/model.py"
@@ -754,6 +844,7 @@ def test_large_graph_parser_timeout_preserves_attempt_budget(gpu_task, tmp_path,
     assert _read_private(tmp_path, "r01", "s1")["s1"]["reason"] == "deadline"
 
 
+@requires_genz
 def test_large_model_after_128_files_and_symlink_guard(gpu_task, tmp_path):
     plan, _, pending, policy, _ = gpu_task
     del policy["graph"]
@@ -779,6 +870,7 @@ def test_large_model_after_128_files_and_symlink_guard(gpu_task, tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="S4 service isolation requires Linux")
+@requires_genz
 def test_multistage_box_reuses_service_and_learns_from_verified_s4(tmp_path, monkeypatch):
     from tests.harness import test_s4
 

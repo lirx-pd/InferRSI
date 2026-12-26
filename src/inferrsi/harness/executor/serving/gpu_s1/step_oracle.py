@@ -27,6 +27,7 @@ from .contracts import (
 )
 from .genz_adapter import dtype_bytes
 from .specs import get_hardware_spec, get_model_spec
+from .workload import matrix_latency
 
 
 class StepCostOracle:
@@ -87,7 +88,13 @@ class StepCostOracle:
 
     def _effective_launch_us(self, cuda_graph_hit: bool) -> float:
         if self.calibration.launch_overhead_us is not None:
-            return self.calibration.launch_overhead_us
+            eager = max(0.0, self.calibration.launch_overhead_us)
+            if cuda_graph_hit:
+                hw = self.hardware
+                return (
+                    eager * hw.launch_overhead_cudagraph_us / max(0.1, hw.launch_overhead_eager_us)
+                )
+            return eager
         return (
             self.hardware.launch_overhead_cudagraph_us
             if cuda_graph_hit
@@ -450,6 +457,7 @@ def compare_oracle_steps(
     overlay: OpDeltaOverlay | None,
     noise: float,
     decode_pair=None,
+    workload=None,
 ) -> S1Report:
     """Compare two capacity-checked oracles on the same weighted workload."""
     parent = parent_oracle.deployment
@@ -490,6 +498,9 @@ def compare_oracle_steps(
     total_weight = sum(step_weights)
     parent_ms = sum(w * r.ms for w, r in zip(step_weights, parent_rows)) / total_weight
     cand_ms = sum(w * r.ms for w, r in zip(step_weights, cand_rows)) / total_weight
+    if workload:
+        parent_ms = matrix_latency(workload, {s: r.ms for s, r in zip(steps, parent_rows)})
+        cand_ms = matrix_latency(workload, {s: r.ms for s, r in zip(steps, cand_rows)})
     rel_change = (cand_ms - parent_ms) / parent_ms if parent_ms > 0.0 else None
     per_step_rel = [
         (c.ms - p.ms) / p.ms if p.ms > 0.0 else 0.0 for p, c in zip(parent_rows, cand_rows)

@@ -3,7 +3,7 @@
 from ...records import service_io as io
 
 
-def window_ms(window, table, batches):
+def window_ms(window, table, batches, *, timeline=None):
     """Advance a single virtual device through one equal-work request window."""
     remaining = dict(enumerate(window["requests"]))
     if any(
@@ -40,6 +40,8 @@ def window_ms(window, table, batches):
         if cost is None:
             return None
         now = start + cost
+        if timeline is not None:
+            timeline.append((now, cost, batch))
     if remaining or not io.positive_number(now):
         raise ValueError("Incomplete window")
     return now

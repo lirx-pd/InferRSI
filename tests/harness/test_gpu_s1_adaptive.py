@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import replace
 
 import pytest
 
@@ -15,12 +17,114 @@ from inferrsi.harness.executor.serving.gpu_s1 import (
     S1Estimator,
     StepCostOracle,
     StepSpec,
+    backend_available,
     diff_graph_sources,
     fit_calibration,
     get_hardware_spec,
+    get_model_spec,
 )
 
+requires_genz = pytest.mark.skipif(not backend_available(), reason="requires inferrsi[gpu-s1]")
 
+
+def test_legacy_model_ids_without_a_local_config():
+    assert get_model_spec("meta-llama/Llama-3.1-8B-Instruct") == get_model_spec("llama3-8b")
+    assert get_model_spec("deepseek-v3-0324").moe_intermediate_size == 2048
+    assert get_model_spec("qwen3.5-35b-a3b").name == "qwen4-35b-a3b"
+
+
+@requires_genz
+def test_moe_residency_routing_and_context_are_conserved():
+    dep = DeploymentSpec("qwen3-30b-a3b", "H100_SXM")
+    oracle = StepCostOracle(dep)
+    model = oracle.model
+    short, long = [oracle.predict_step(StepSpec("decode", (n,))) for n in (16, 8192)]
+    assert long.kv_memory_gb == pytest.approx(short.kv_memory_gb * 512)
+    assert long.ms > short.ms
+    assert 54 < short.weight_memory_gb < 60 and oracle.kv_capacity_blocks() > 0
+    wide = StepCostOracle(dep, model=replace(model, moe_intermediate_size=1536))
+    assert wide.predict_step(StepSpec("decode", (16,))).weight_memory_gb == pytest.approx(
+        short.weight_memory_gb + 54
+    )
+    for tokens in (1, 8, 15, 16, 17, 31, 32):
+        table, _ = oracle.backend._run_genz_df(StepSpec("prefill", (tokens,)))
+        routed = table["Layer Name"].isin(["up+gate", "down"])
+        macs = table.loc[routed, "Num ops (MFLOP)"].sum() * 1e6 / 2
+        expected = 3 * model.hidden_size * model.moe_intermediate_size * model.num_experts_per_tok
+        assert macs == pytest.approx(tokens * expected)
+        row = oracle.predict_step(StepSpec("prefill", (tokens,)))
+        assert row.total_flops >= 2 * macs * model.num_hidden_layers
+
+
+@requires_genz
+def test_ep_reuses_attention_ranks_and_accounts_for_shared_and_dense_layers():
+    dep = DeploymentSpec("qwen3-30b-a3b", "H100_SXM", tp=2)
+    step = StepSpec("decode", (32, 128))
+    tp = StepCostOracle(dep)
+    ep = StepCostOracle(replace(dep, ep=2))
+    a, b = tp.predict_step(step), ep.predict_step(step)
+    assert a.kv_memory_gb == b.kv_memory_gb
+    assert a.op_breakdown_ms["attention"] == b.op_breakdown_ms["attention"]
+    assert a.comm_ms != b.comm_ms
+    with pytest.raises(ValueError, match="expert group"):
+        StepCostOracle(replace(dep, ep=3)).predict_step(step)
+    model = replace(ep.model, num_shared_experts=1, shared_expert_intermediate_size=512)
+    shared = StepCostOracle(ep.deployment, model=model).predict_step(step)
+    increment = 3 * 512 * model.hidden_size * model.num_hidden_layers * 2 / dep.tp / 1024**3
+    assert shared.weight_memory_gb - b.weight_memory_gb == pytest.approx(increment)
+    mixed = StepCostOracle(dep, model=replace(model, first_k_dense_replace=3)).predict_step(step)
+    assert mixed.weight_memory_gb < shared.weight_memory_gb
+
+
+@requires_genz
+def test_calibrated_launch_and_interleaved_physics_cache(tmp_path, monkeypatch):
+    from GenZ.Models import get_language_model
+
+    monkeypatch.setattr(get_language_model, "save_layers", lambda **kw: pytest.fail("CSV export"))
+    path = tmp_path / "steps.json"
+    dep = DeploymentSpec("qwen3-8b", "H100_SXM", cuda_graph=False)
+    cal = CalibrationProfile(launch_overhead_us=5.0)
+    eager, graph = [
+        StepCostOracle(replace(dep, cuda_graph=hit), calibration=cal, cache_path=path)
+        for hit in (False, True)
+    ]
+    for length in (128, 512):
+        step = StepSpec("decode", (length,) * 4)
+        assert eager.predict_step(step).ms > graph.predict_step(step).ms
+    assert len(json.loads(path.read_bytes())["steps"]) == 4
+    smaller = StepCostOracle(replace(dep, gpu_memory_utilization=0.6), cache_path=path)
+    assert 0 < smaller.kv_capacity_blocks() < eager.kv_capacity_blocks()
+    assert len(json.loads(path.read_bytes())["kv_blocks"]) == 2
+    engine = AdaptiveS1Engine(base_calibration=cal)
+    engine.calibrate_baseline(eager, [AnchorSample(step, 10.0)], baseline_attempt_id="base")
+    assert engine.live_calibration.launch_overhead_us == 5.0
+
+
+def test_shared_cost_correction_is_prequential_and_persistent(tmp_path):
+    engine = AdaptiveS1Engine()
+    opts = dict(track="config", phys_delta=0.1, cost_features=(0.1, 0.2, 0.0, 0.0, -0.6, 0.0))
+    for i in range(8):
+        pred = engine.predict(**opts)
+        row = engine.observe(
+            attempt_id=str(i),
+            parent_id="p",
+            track="config",
+            phys_delta=0.1,
+            snapshot=pred.to_dict(),
+            actual_delta=0.4,
+        )
+        assert row["pre_relative_change"] == pred.relative_change
+        assert row["eligible"]
+    path = tmp_path / "state.json"
+    engine.save(path)
+    loaded = AdaptiveS1Engine.load(path)
+    for track in ("config", "scheduler"):
+        pred = loaded.predict(**dict(opts, track=track))
+        assert pred.active_expert == "physics_residual" and 0.1 < pred.relative_change <= 0.4
+    assert loaded.predict(**dict(opts, phys_delta=0, cost_features=(0.0,) * 6)).relative_change == 0
+
+
+@requires_genz
 def test_generic_rtx4060_skus_and_auto_eager_floor():
     from inferrsi.harness.executor.serving.gpu_s1 import ModelSpec
 
@@ -144,10 +248,11 @@ def test_layer1_rls_learns_true_per_edit_microsecond_costs():
     assert sum(late_errs) / len(late_errs) < (sum(early_errs) / len(early_errs)) * 0.35
 
 
+@requires_genz
 def test_extrapolated_savings_cannot_exceed_parent_latency():
     dep = DeploymentSpec(model="qwen3-8b", sku="L20X", tp=1, cuda_graph=False)
     engine = AdaptiveS1Engine()
-    layers = StepCostOracle(dep).model.num_hidden_layers
+    layers = get_model_spec(dep.model).num_hidden_layers
     for i in range(5):
         engine.observe(
             attempt_id=str(i),
@@ -173,6 +278,7 @@ def test_extrapolated_savings_cannot_exceed_parent_latency():
     assert report.relative_change >= -0.95 and report.candidate_ms > 0
 
 
+@requires_genz
 def test_measured_and_learned_sync_costs_use_the_same_units():
     dep = DeploymentSpec(model="qwen3-8b", sku="L20X", tp=1, cuda_graph=False)
     costs = {"item": 3, "synchronize": 5, "graph_break": 7}
@@ -273,6 +379,7 @@ def test_same_attempt_is_scored_once_against_original_prediction(tmp_path):
         assert engine.rls._modes["mixed"]["updates"] == i
 
 
+@requires_genz
 def test_identical_steps_do_not_rescale_rls_targets():
     dep = DeploymentSpec(model="qwen3-8b", sku="L20X")
     step = StepSpec("prefill", (512,))
@@ -288,6 +395,7 @@ def test_identical_steps_do_not_rescale_rls_targets():
     assert multiple.relative_change == pytest.approx(single.relative_change)
 
 
+@requires_genz
 def test_calibration_validates_whole_shapes_and_normalizes_hotspots():
     dep = DeploymentSpec(model="qwen3-8b", sku="L20X")
     oracle = StepCostOracle(dep)
@@ -350,6 +458,7 @@ def test_lcb_aci_and_tier_a_precedence():
     assert engine.aci_quantile < q_after_spike
 
 
+@requires_genz
 def test_closed_loop_36_round_rsi_trajectory_improves_across_regime_shift(tmp_path):
     """End-to-end 36-round RSI simulation with baseline anchoring and Round-18 parent promotion.
 
@@ -574,6 +683,7 @@ class Decoder:
     )
 
 
+@requires_genz
 def test_genz_upstream_models_chunked_and_moe_decomposition():
     from inferrsi.harness.executor.serving.gpu_s1 import (
         DeploymentSpec,

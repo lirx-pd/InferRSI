@@ -11,7 +11,7 @@ from typing import Any
 
 from ....records.atomic_json import atomic_write_json
 from ...artifact_sandbox import read_regular
-from .anchor_calibrator import _normalize_hotspot_shares, reanchor_calibration
+from .anchor_calibrator import _normalize_hotspot_shares, _solve_linear_system, reanchor_calibration
 from .contracts import (
     AnchorSample,
     CalibrationProfile,
@@ -251,6 +251,7 @@ class AdaptivePrediction:
     aci_quantile: float
     active_expert: str
     advice: str
+    cost_features: tuple[float, ...] = ()
 
     def to_dict(self):
         return asdict(self)
@@ -308,10 +309,23 @@ class AdaptiveS1Engine:
         if any(row["id"] == attempt_id for row in self._anchors):
             return
         for a in anchors:
+            # A shape alone cannot identify the launch mode or the deployment that ran it.
+            raw = oracle.predict_step_components(a.step)
             self._anchors.append(
                 dict(
                     id=attempt_id,
                     anchor=a.to_dict(),
+                    components={
+                        key: raw[key]
+                        for key in (
+                            "compute_ms",
+                            "memory_ms",
+                            "comm_ms",
+                            "overhead_ms",
+                            "active_tokens",
+                            "cuda_graph_hit",
+                        )
+                    },
                     epoch=self.regime_epoch,
                     round=self.round_counter,
                 )
@@ -324,6 +338,7 @@ class AdaptiveS1Engine:
             lineage.add(head)
             head = self._parents.get(head)
         weighted = []
+        components = []
         for row in self._anchors:
             a = AnchorSample.from_dict(row["anchor"])
             w = self.options["recency_decay"] ** (self.round_counter - row["round"])
@@ -332,9 +347,11 @@ class AdaptiveS1Engine:
                 w *= self.options["lineage_decay"]
             if w > 0:
                 weighted.append(replace(a, weight=a.weight * w))
+                components.append(row["components"])
         self.live_calibration = reanchor_calibration(
             oracle,
             weighted,
+            components=components,
             prior_profile=self.live_calibration,
             hotspot_shares=hotspots,
             hotspot_blend=0.80 if promoted else 0.25,
@@ -369,10 +386,9 @@ class AdaptiveS1Engine:
         self._anchor(base_oracle, new_head_id, measured_anchors, kineto_hotspots, promoted=True)
         return self.live_calibration
 
-    def _prefer_rls(self, mode):
-        rows = [r for r in self._observations.values() if r["mode"] == mode and r["eligible"]][-24:]
+    def _compare_predictions(self, rows):
         if len(rows) < 3:
-            return False
+            return False, False
         actual = [r["actual_relative_change"] for r in rows]
 
         def score(key):
@@ -388,7 +404,40 @@ class AdaptiveS1Engine:
 
         prior, fp, rho = score("phys_relative_change")
         learned, learned_fp, learned_rho = score("rls_relative_change")
-        return learned < prior and learned_fp <= fp and learned_rho >= rho
+        return learned < prior, learned_fp <= fp and learned_rho >= rho
+
+    def _correct_cost(self, features, prior, rows):
+        """Estimate shared log-cost slopes and drift against the current reference."""
+        if not rows or not any(features):
+            return prior
+        n = len(features) + 1
+        gram = [[0.0] * n for _ in range(n)]
+        rhs = [0.0] * n
+        mass = 0.0
+        limit = 0.0
+        for row in rows:
+            same_parent = row["parent_id"] == self.lineage_head_id
+            x = (*row["cost_features"], float(same_parent))
+            error = math.log1p(row["actual_relative_change"]) - math.log1p(
+                row["phys_relative_change"]
+            )
+            weight = self.options["recency_decay"] ** (self.round_counter - row["round"])
+            mass += weight
+            limit = max(limit, abs(error))
+            for i, a in enumerate(x):
+                rhs[i] += weight * a * error
+                for j, b in enumerate(x):
+                    gram[i][j] += weight * a * b
+        if not mass:
+            return prior
+        # Penalize a one-RMS change equally across dimensions, with a noise floor.
+        for i in range(n):
+            gram[i][i] += max(self.noise**2, gram[i][i] / mass)
+        coef = _solve_linear_system(gram, rhs)
+        if not coef:
+            return prior
+        shift = sum(a * b for a, b in zip(coef, (*features, 1.0), strict=True))
+        return math.expm1(math.log1p(prior) + max(-limit, min(limit, shift)))
 
     def predict(
         self,
@@ -401,12 +450,32 @@ class AdaptiveS1Engine:
         num_layers=1,
         has_tier_a_cliff=False,
         attempt_id=None,
+        cost_features=(),
     ):
         exposure = self.rls.build_exposure_vector(layer_edits=layer_edits, num_layers=num_layers)
         rls, sigma, count = self.rls.predict(
             exec_mode=exec_mode, phys_delta=phys_delta, parent_ms=parent_ms, exposure=exposure
         )
-        use_rls = track == "graph" and count and self._prefer_rls(exec_mode)
+        history = self._observations.values()
+        use_rls, safe_direction = False, True
+        rows = []
+        if track == "graph" and count:
+            edits = [
+                r
+                for r in history
+                if r["mode"] == exec_mode and r["track"] == "graph" and r["eligible"]
+            ]
+            use_rls = all(self._compare_predictions(edits[-24:]))
+        elif any(cost_features) and not has_tier_a_cliff and phys_delta > -1:
+            rows = [
+                r
+                for r in history
+                if r.get("cost_features")
+                and r["eligible"]
+                and len(r["cost_features"]) == len(cost_features)
+            ][-24:]
+            rls = self._correct_cost(cost_features, phys_delta, rows)
+            use_rls, safe_direction = self._compare_predictions(rows)
         # An extrapolated saving cannot consume the entire parent step.
         if use_rls and rls < -0.95:
             use_rls = False
@@ -414,6 +483,10 @@ class AdaptiveS1Engine:
         pred = max(-0.95, rls if use_rls else phys_delta)
         cal = self.live_calibration
         error = cal.loo_mape if cal.loo_mape is not None else cal.fit_mape
+        if len(rows) >= 3:
+            # Paired changes share most errors of the absolute step calibration.
+            key = "rls_relative_change" if use_rls else "phys_relative_change"
+            error = math.sqrt(mean((r[key] - r["actual_relative_change"]) ** 2 for r in rows))
         uncertainty = max(0.12 if error is None else error, sigma)
         width = self.options["lcb_z"] * uncertainty + self.aci_quantile
         advice = "unknown"
@@ -421,6 +494,9 @@ class AdaptiveS1Engine:
             advice = "regression"
         elif pred + width < -self.noise:
             advice = "improvement"
+        # Better magnitude estimates alone cannot authorize a directional decision.
+        if use_rls and not safe_direction and not has_tier_a_cliff:
+            advice = "unknown"
         return AdaptivePrediction(
             pred,
             phys_delta,
@@ -429,8 +505,11 @@ class AdaptiveS1Engine:
             pred - width,
             pred + width,
             self.aci_quantile,
-            "physics_rls" if use_rls else "physics_prior",
+            ("physics_residual" if cost_features else "physics_rls")
+            if use_rls
+            else "physics_prior",
             advice,
+            cost_features,
         )
 
     def observe(
@@ -488,7 +567,14 @@ class AdaptiveS1Engine:
             ),
         )
         self._parents[attempt_id] = parent_id
-        updated = False
+        features = snapshot.get("cost_features") or ()
+        updated = bool(
+            any(features)
+            and not is_cliff
+            and track in ("config", "scheduler")
+            and min(phys_delta, actual_delta) > -1
+            and all(map(is_finite_number, features))
+        )
         if track == "graph" and layer_edits and not is_cliff:
             exposure = self.rls.build_exposure_vector(
                 layer_edits=layer_edits, num_layers=num_layers
@@ -503,6 +589,7 @@ class AdaptiveS1Engine:
         self.active_expert = snapshot["active_expert"]
         row = dict(
             attempt_id=attempt_id,
+            parent_id=parent_id,
             fidelity=fidelity,
             mode=exec_mode,
             track=track,
@@ -512,6 +599,8 @@ class AdaptiveS1Engine:
             phys_relative_change=phys_delta,
             rls_relative_change=snapshot["rls_relative_change"],
             eligible=updated,
+            cost_features=features,
+            round=self.round_counter,
             abs_error=error,
             prior_abs_error=abs(phys_delta - actual_delta),
             pre_active_expert=self.active_expert,
@@ -581,7 +670,9 @@ class AdaptiveS1Engine:
         engine.live_calibration = CalibrationProfile.from_dict(data["live_calibration"])
         engine.baseline_calibration = CalibrationProfile.from_dict(data["baseline_calibration"])
         engine.rls._modes = data["modes"]
-        engine._anchors, engine._parents = data["anchors"], data["parents"]
+        # Older checkpoints retain their fit, but their raw deployment cannot be reconstructed.
+        engine._anchors = [row for row in data["anchors"] if "components" in row]
+        engine._parents = data["parents"]
         engine._observations = {r["attempt_id"]: r for r in data["observations"]}
         engine._previews = data["previews"]
         engine.round_counter = len(engine._observations)

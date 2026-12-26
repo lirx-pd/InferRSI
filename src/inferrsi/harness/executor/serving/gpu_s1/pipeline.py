@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 from .step_oracle import StepCostOracle, capacity_failure, compare_oracle_steps
+from .workload import cost_features, step_costs
 
 
 class S1Estimator:
@@ -26,6 +27,7 @@ class S1Estimator:
         attempt_id=None,
         noise=0.03,
         weights=None,
+        workload=None,
         decode_deployment=None,
         candidate_decode=None,
     ):
@@ -50,6 +52,7 @@ class S1Estimator:
             candidate,
             steps,
             weights=weights,
+            workload=workload,
             overlay=overlay,
             noise=noise,
             decode_pair=decode_pair,
@@ -67,17 +70,33 @@ class S1Estimator:
         }
         mode = next(iter(modes)) if len(modes) == 1 else "mixed"
         edits = overlay.measured_edits() if overlay and report.track == "graph" else {}
+        features = ()
+        if report.track == "config" and not decode_pair:
+            features = cost_features(
+                step_costs(parent.deployment, rows, report.parent_ms),
+                step_costs(
+                    candidate.deployment, report.details["candidate_table"], report.candidate_ms
+                ),
+            )
         ap = adaptive_engine.predict(
             track=report.track,
             parent_ms=report.parent_ms,
             phys_delta=report.relative_change,
             exec_mode=mode,
             layer_edits=edits,
+            cost_features=features,
             num_layers=parent.model.num_hidden_layers,
             attempt_id=attempt_id,
             has_tier_a_cliff=report.tier == "tier_a_cliff",
         )
         details = dict(report.details, adaptive=ap.to_dict(), exec_mode=mode, layer_edits=edits)
+        if features:
+            within_noise = abs(ap.relative_change) <= noise
+            report = replace(
+                report,
+                reason="within_noise_band" if within_noise else "ok",
+                tier="unclassified" if within_noise else "tier_b_coarse",
+            )
         return replace(
             report,
             advice=ap.advice,

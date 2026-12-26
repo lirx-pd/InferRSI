@@ -152,6 +152,34 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         max_position_embeddings=40960, num_experts=128, num_experts_per_tok=8,
         moe_intermediate_size=768,
     ),
+    "qwen4-35b-a3b": ModelSpec(
+        name="qwen4-35b-a3b", num_hidden_layers=40, hidden_size=2048, intermediate_size=6144,
+        num_attention_heads=32, num_key_value_heads=4, head_dim=128, vocab_size=248320,
+        max_position_embeddings=262144, num_experts=256, num_experts_per_tok=8,
+        moe_intermediate_size=512, num_shared_experts=1,
+    ),
+    "llama-3.1-8b": ModelSpec(
+        name="llama-3.1-8b", num_hidden_layers=32, hidden_size=4096, intermediate_size=14336,
+        num_attention_heads=32, num_key_value_heads=8, head_dim=128, vocab_size=128256,
+        max_position_embeddings=131072,
+    ),
+    "deepseek-v3": ModelSpec(
+        name="deepseek-v3", num_hidden_layers=61, hidden_size=7168, intermediate_size=18432,
+        num_attention_heads=128, num_key_value_heads=128, head_dim=128, vocab_size=129280,
+        max_position_embeddings=163840, num_experts=256, num_experts_per_tok=8,
+        moe_intermediate_size=2048, num_shared_experts=1, first_k_dense_replace=3,
+        is_mla=True, kv_lora_rank=512, qk_rope_head_dim=64, qk_nope_head_dim=128, v_head_dim=128,
+    ),
+}
+
+_MODEL_ALIASES = {
+    **{
+        f"{prefix}-{size}": f"llama-3.1-{size}"
+        for size in ("8b", "70b")
+        for prefix in ("meta-llama-3.1", "llama3.1", "llama-3", "llama3")
+    },
+    "qwen3.5-35b-a3b": "qwen4-35b-a3b",
+    "deepseek-r1": "deepseek-v3",
 }
 
 _STRIP_SUFFIXES = (
@@ -244,7 +272,7 @@ def _normalize_model_name(name: str) -> str:
             if m_date and m_date.start() > 0:
                 key = key[: m_date.start()].rstrip("-")
                 changed = True
-    return key
+    return _MODEL_ALIASES.get(key, key)
 
 
 def _parse_hf_config_dict(cfg: dict[str, Any], fallback_name: str) -> ModelSpec:
@@ -317,6 +345,8 @@ def _parse_hf_config_dict(cfg: dict[str, Any], fallback_name: str) -> ModelSpec:
         num_experts_per_tok=top_k,
         moe_intermediate_size=moe_inter,
         num_shared_experts=shared,
+        shared_expert_intermediate_size=int(src.get("shared_expert_intermediate_size") or 0),
+        first_k_dense_replace=int(src.get("first_k_dense_replace") or 0),
         moe_layer_freq=moe_freq,
         is_mla=bool(src.get("is_mla", False)) or kv_lora > 0,
         kv_lora_rank=kv_lora,

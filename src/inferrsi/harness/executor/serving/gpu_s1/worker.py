@@ -196,18 +196,22 @@ def predict_job(case):
     hw = Path(case["custom_hw_path"]) if case.get("custom_hw_path") else None
     cache = Path(case["physics_cache_path"]) if case.get("physics_cache_path") else None
     rows = []
+    oracles = {}
     for raw in case["steps"]:
         step = StepSpec.from_dict(raw)
-        dep = parse_deployment(identity, phase=step.phase, custom_hw_path=hw)
-        oracle = StepCostOracle(
-            dep,
-            calibration=CalibrationProfile.from_dict(case.get("calibration") or {}),
-            custom_hw_path=hw,
-            hf_config_path=Path(case["hf_config_path"]) if case.get("hf_config_path") else None,
-            cache_path=cache,
-        )
-        if dep.sku != "generic" and oracle.kv_capacity_blocks() <= 0:
-            raise ValueError("vram_oom_cliff")
+        if step.phase not in oracles:
+            dep = parse_deployment(identity, phase=step.phase, custom_hw_path=hw)
+            oracle = StepCostOracle(
+                dep,
+                calibration=CalibrationProfile.from_dict(case.get("calibration") or {}),
+                custom_hw_path=hw,
+                hf_config_path=Path(case["hf_config_path"]) if case.get("hf_config_path") else None,
+                cache_path=cache,
+            )
+            if dep.sku != "generic" and oracle.kv_capacity_blocks() <= 0:
+                raise ValueError("vram_oom_cliff")
+            oracles[step.phase] = oracle
+        oracle = oracles[step.phase]
         row = oracle.predict_step(step).to_inferrsi_row()
         if not is_positive_finite(row["ms"]):
             raise ValueError("Invalid GPU step latency")

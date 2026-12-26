@@ -52,7 +52,7 @@ relative to the retained candidate trees.
 | Input | Behavior |
 | --- | --- |
 | C1 · `deployment.entry` | Compare JSON settings for block size, memory utilization, KV dtype, CUDA graphs, eager execution, capture sizes and quantization. Candidate JSON cannot select host paths or commands. |
-| C2 · `window` | Replay the candidate and promoted parent schedulers in the artifact sandbox with the same requests and current cost table. The original baseline uses `parent_batches`. Missing shapes yield unknown advice. |
+| C2 · `window` | Replay both schedulers in the artifact sandbox with the same requests, pricing each deployment separately. The original baseline uses `parent_batches`. Missing shapes yield unknown advice. |
 | C3 · Python sources | Compare the retained parent and candidate, including files reverted to the original baseline. Use `graph.entry`, `graph.entries` and optional `graph.entrypoint` to narrow the comparison. Static analysis counts explicit operations in changed methods and examines both sides of dynamic branches. It cannot determine branch frequency. |
 | C4 · `kernel.entry` or a changed `.ptxas` file | Compare compiler resource summaries, including registers and spills. These counts alone give no latency verdict. |
 
@@ -71,13 +71,31 @@ latencies approximate per-step costs. Verified Kineto device operators supply
 hotspot shares. The estimator weights recent anchors on the selected lineage
 more heavily and holds out whole step shapes for validation.
 
+Each measured anchor retains the uncalibrated cost components and graph mode of
+the deployment that ran it. On loading older checkpoints, S1 retains the fitted
+profile and excludes historical anchors whose deployment cannot be recovered.
+
+For text matrices without explicit steps, the estimator fills and drains a
+decode pool in request order up to the configured concurrency. It approximates
+saturated traffic and uses midpoint contexts between completions. Bucket TPOT
+anchors use the most frequent decode shape for that bucket. A prefill window
+whose tiles identify every matrix request by its one-based `prompt` ordinal
+also estimates waiting and decode time. Other windows retain device elapsed
+time as their objective. These estimates do not reconstruct measured queue traces.
+
 A round contributes at most one S4 observation against the original prediction.
 S3 is retained for comparison only. Quality failures, unverified cleanup and
 inconclusive results do not train the model. A verified performance regression
 can still teach it. Both the physical model and recursive least squares use
 microseconds per layer for edits including `item` and `synchronize`. Graph
-breaks are charged once per step. Learned estimates apply only when recent
-error improves without worsening false regressions or rank correlation.
+breaks are charged once per step. Configuration and scheduler comparisons use
+one recency-weighted ridge fit of log latency residuals per session scope.
+It uses contrasts in latency, service time, blocking, chunk size, graph coverage
+and padding, with a drift term for the current parent. Each prediction is
+scored before its measurement can enter the fit. A lower recent absolute error
+can select the corrected point estimate. Directional advice also requires
+no increase in false regressions and no decrease in rank correlation.
+Graph edits keep their separate per-operation recursive least squares model.
 If estimated savings exceed 95% of the parent latency, S1 falls back to the
 physical estimate and widens the interval.
 
